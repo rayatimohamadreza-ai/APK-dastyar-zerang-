@@ -1,0 +1,6 @@
+{
+  "name": "دستیار زرنگ",
+  "description": "دستیار هوشمند فارسی با طراحی نئونی تیره، ناوبری هفت‌بخشی و بهینه‌سازی‌شده برای گوشی Redmi Note 8",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">دستیار زرنگ</string>
+    <string name="app_subtitle">دستیار هوشمند فارسی</string>
+    <string name="developer_name">MOHAMADREZA RAYATI</string>
+
+    <!-- وضعیت و ناوبری -->
+    <string name="status_ready_offline">آماده استفاده</string>
+    <string name="status_stage_one_badge">فعال</string>
+    <string name="nav_back">بازگشت</string>
+    <string name="nav_home">خانه</string>
+    <string name="nav_text_chat">چت متنی</string>
+    <string name="nav_history">تاریخچه</string>
+    <string name="nav_settings">تنظیمات</string>
+    <string name="voice_ready_badge">آماده مکالمه صوتی</string>
+
+    <!-- هفت بخش صفحه اصلی -->
+    <string name="section_text_chat_title">چت متنی</string>
+    <string name="section_text_chat_desc">گفت‌وگو، کد و تحلیل فایل</string>
+    <string name="section_voice_chat_title">چت صوتی</string>
+    <string name="section_voice_chat_desc">مکالمه و پاسخ صوتی</string>
+    <string name="section_live_talk_title">مکالمه زنده</string>
+    <string name="section_live_talk_desc">گفت‌وگوی زنده و بیدارباش</string>
+    <string name="section_image_gen_title">تصویرساز</string>
+    <string name="section_image_gen_desc">ساخت تصویر با هوش مصنوعی</string>
+    <string name="section_phone_cmd_title">فرمان گوشی</string>
+    <string name="section_phone_cmd_desc">پیامک، آلارم و کنترل گوشی</string>
+    <string name="section_history_title">تاریخچه</string>
+    <string name="section_history_desc">مکالمات، تصاویر و حافظه</string>
+    <string name="section_settings_title">تنظیمات</string>
+    <string name="section_settings_desc">تم، صدا و تنظیمات</string>
+
+    <!-- دکمه مرکزی -->
+    <string name="center_mic_label">شروع مکالمه صوتی</string>
+    <string name="center_mic_cd">دکمه مرکزی شروع مکالمه صوتی دستیار زرنگ</string>
+
+    <!-- صفحه تنظیمات -->
+    <string name="settings_appearance_title">ظاهر و بهینه‌سازی</string>
+    <string name="settings_accent_label">رنگ نئونی غالب</string>
+    <string name="settings_motion_title">انیمیشن‌های سبک</string>
+    <string name="settings_motion_desc">کاهش افکت‌ها برای مصرف کمتر باتری و رم</string>
+    <string name="settings_device_title">بهینه‌سازی باتری و MIUI</string>
+    <string name="settings_vpn_title">دسترسی آفلاین و آنلاین</string>
+    <string name="settings_about_title">درباره برنامه</string>
+
+    <!-- سرویس تبدیل متن به گفتار فارسی -->
+    <string name="tts_notification_channel_name">پخش صدای دستیار زرنگ</string>
+    <string name="tts_notification_speaking_title">دستیار زرنگ در حال صحبت است</string>
+    <string name="tts_notification_paused_title">پخش صدا مکث شد</string>
+    <string name="tts_action_pause">مکث</string>
+    <string name="tts_action_resume">ادامه</string>
+    <string name="tts_action_stop">توقف</string>
+    <string name="text_chat_speak_reply">خواندن پاسخ با صدا</string>
+    <string name="text_chat_stop_speaking">توقف خواندن</string>
+    <string name="text_chat_auto_speak_on">خواندن خودکار پاسخ‌ها فعال است</string>
+    <string name="text_chat_auto_speak_off">فعال‌سازی خواندن خودکار پاسخ‌ها</string>
+    <string name="tts_diagnostics_title">عیب‌یابی سرویس TTS و فوکوس صدا</string>
+    <string name="tts_diagnostics_open_button">تست و عیب‌یابی سرویس TTS و فوکوس صدا</string>
+</resources>
