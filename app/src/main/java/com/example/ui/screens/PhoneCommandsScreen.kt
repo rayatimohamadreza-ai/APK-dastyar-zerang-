@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.ContactsContract
-import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -89,6 +88,8 @@ fun PhoneCommandsScreen(
   onCommandInputChange: (String) -> Unit,
   onStartVoiceCommand: () -> Unit,
   onStopVoiceCommand: () -> Unit,
+  onMicPermissionDenied: () -> Unit = {},
+  onClearSttError: () -> Unit = {},
   onExecuteCommand: (String) -> Unit,
   onUpdateSmsDraft: (String, String, String) -> Unit,
   onPickedContactUri: (Uri) -> Unit,
@@ -103,9 +104,6 @@ fun PhoneCommandsScreen(
   onLaunchApp: (InstalledAppEntry) -> Unit,
   onAddCustomAlias: (String, InstalledAppEntry) -> Unit,
   onRemoveCustomAlias: (CustomAppAlias) -> Unit,
-  onSummarizeNotificationsOffline: (Boolean) -> Unit,
-  onSummarizeNotificationsWithAi: () -> Unit,
-  onClearNotifications: () -> Unit,
   onClearBanner: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -133,7 +131,7 @@ fun PhoneCommandsScreen(
 
   val micPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-      if (granted) onStartVoiceCommand()
+      if (granted) onStartVoiceCommand() else onMicPermissionDenied()
     }
 
   Scaffold(
@@ -150,7 +148,7 @@ fun PhoneCommandsScreen(
               style = MaterialTheme.typography.titleMedium,
             )
             Text(
-              text = "پیامک، آلارم، موسیقی، برنامه‌ها و اعلان‌ها (بدون VPN)",
+              text = "پیامک، آلارم، موسیقی و اجرای برنامه‌ها (بدون VPN)",
               style = MaterialTheme.typography.labelSmall,
               color = primary,
             )
@@ -269,6 +267,48 @@ fun PhoneCommandsScreen(
                 }
               }
 
+              if (uiState.sttState.isListening) {
+                Surface(
+                  modifier = Modifier.fillMaxWidth(),
+                  shape = RoundedCornerShape(12.dp),
+                  color = primary.copy(alpha = 0.12f),
+                  border = BorderStroke(1.dp, primary.copy(alpha = 0.45f)),
+                ) {
+                  Text(
+                    text =
+                      uiState.sttState.partialTranscript.ifBlank {
+                        "در حال گوش دادن به فرمان فارسی..."
+                      },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = primary,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                  )
+                }
+              }
+
+              uiState.sttState.errorMessage?.let { sttErr ->
+                Surface(
+                  modifier = Modifier.fillMaxWidth(),
+                  shape = RoundedCornerShape(12.dp),
+                  color = NeonError.copy(alpha = 0.12f),
+                  border = BorderStroke(1.dp, NeonError.copy(alpha = 0.45f)),
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                  ) {
+                    Text(
+                      text = sttErr,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = NeonError,
+                      modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onClearSttError) { Text("بستن") }
+                  }
+                }
+              }
+
               // Quick clickable command examples
               Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -278,7 +318,6 @@ fun PhoneCommandsScreen(
                   "ساعت ۷:۳۰ صبح آلارم بذار",
                   "آهنگ بعدی",
                   "دوربین رو باز کن",
-                  "اعلان‌ها رو بخون",
                 ).forEach { sample ->
                   Surface(
                     modifier =
@@ -402,23 +441,6 @@ fun PhoneCommandsScreen(
                 onLaunchApp = onLaunchApp,
                 onAddAlias = onAddCustomAlias,
                 onRemoveAlias = onRemoveCustomAlias,
-              )
-
-            PhoneCommandTab.NOTIFICATIONS ->
-              NotificationsSection(
-                isAccessGranted = uiState.isNotificationAccessGranted,
-                notifications = uiState.notifications,
-                summaryText = uiState.notificationSummaryText,
-                isSummarizingAi = uiState.isSummarizingNotificationsWithAi,
-                hasApiProfile = uiState.hasAnyApiProfile,
-                primary = primary,
-                onOpenNotificationAccessSettings = {
-                  val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-                  runCatching { context.startActivity(intent) }
-                },
-                onSummarizeOfflineAndSpeak = onSummarizeNotificationsOffline,
-                onSummarizeWithAi = onSummarizeNotificationsWithAi,
-                onClearNotifications = onClearNotifications,
               )
           }
         }

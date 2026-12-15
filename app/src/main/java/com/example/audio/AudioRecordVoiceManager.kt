@@ -147,6 +147,8 @@ class AudioRecordVoiceManager(private val context: Context) {
     }
     if (recordingActive.get()) return true
 
+    LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_RECORDER, true)
+
     val minBuffer =
       AudioRecord.getMinBufferSize(
         WavAudioUtils.SAMPLE_RATE_HZ,
@@ -154,6 +156,7 @@ class AudioRecordVoiceManager(private val context: Context) {
         AudioFormat.ENCODING_PCM_16BIT,
       )
     if (minBuffer <= 0) {
+      LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_RECORDER, false)
       _state.value =
         AudioRecordUiState(errorMessage = "سخت‌افزار ضبط صدای این دستگاه در دسترس نیست.")
       return false
@@ -170,15 +173,18 @@ class AudioRecordVoiceManager(private val context: Context) {
           bufferSize,
         )
       } catch (_: SecurityException) {
+        LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_RECORDER, false)
         _state.value = AudioRecordUiState(errorMessage = "دسترسی میکروفون رد شده است.")
         return false
       } catch (_: IllegalArgumentException) {
+        LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_RECORDER, false)
         _state.value = AudioRecordUiState(errorMessage = "راه‌اندازی AudioRecord ناموفق بود.")
         return false
       }
 
     if (recorder.state != AudioRecord.STATE_INITIALIZED) {
       recorder.release()
+      LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_RECORDER, false)
       _state.value =
         AudioRecordUiState(
           errorMessage = "میکروفون آماده نشد؛ ممکن است برنامه دیگری در حال استفاده از آن باشد."
@@ -193,6 +199,7 @@ class AudioRecordVoiceManager(private val context: Context) {
       recorder.startRecording()
     } catch (_: Exception) {
       recorder.release()
+      LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_RECORDER, false)
       _state.value = AudioRecordUiState(errorMessage = "شروع ضبط صدا با خطا مواجه شد.")
       return false
     }
@@ -252,6 +259,7 @@ class AudioRecordVoiceManager(private val context: Context) {
           if (audioRecord === recorder) {
             audioRecord = null
           }
+          LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_RECORDER, false)
         }
 
         if (maxReached) {
@@ -268,6 +276,7 @@ class AudioRecordVoiceManager(private val context: Context) {
       val job = recordingJob
       job?.join()
       recordingJob = null
+      LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_RECORDER, false)
 
       val file = currentOutputFile
       val durationMs = (System.currentTimeMillis() - recordingStartedAtMs).coerceAtLeast(0L)
@@ -301,6 +310,7 @@ class AudioRecordVoiceManager(private val context: Context) {
     _state.value = AudioRecordUiState(isRecording = false, amplitude = 0f, elapsedSeconds = 0)
     scope.launch {
       job?.join()
+      LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_RECORDER, false)
       file?.delete()
     }
   }
@@ -311,6 +321,7 @@ class AudioRecordVoiceManager(private val context: Context) {
 
   fun release() {
     recordingActive.set(false)
+    LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_RECORDER, false)
     runCatching { audioRecord?.stop() }
     runCatching { audioRecord?.release() }
     audioRecord = null
@@ -320,6 +331,7 @@ class AudioRecordVoiceManager(private val context: Context) {
   }
 
   companion object {
+    private const val MIC_OWNER_RECORDER = "audio_recorder"
     const val MIN_VALID_MS = 300L
     const val MAX_RECORDING_MS = 60_000L
   }

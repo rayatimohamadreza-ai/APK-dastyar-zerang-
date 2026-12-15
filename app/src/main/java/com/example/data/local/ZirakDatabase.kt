@@ -17,7 +17,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
       MemoryFactEntity::class,
       GeneratedImageEntity::class,
     ],
-  version = 4,
+  version = 5,
   exportSchema = false,
 )
 abstract class ZirakDatabase : RoomDatabase() {
@@ -75,6 +75,13 @@ abstract class ZirakDatabase : RoomDatabase() {
         }
       }
 
+    val MIGRATION_4_5 =
+      object : Migration(4, 5) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL("ALTER TABLE `chat_messages` ADD COLUMN `groundingJson` TEXT")
+        }
+      }
+
     fun getInstance(context: Context): ZirakDatabase {
       return instance
         ?: synchronized(this) {
@@ -84,7 +91,7 @@ abstract class ZirakDatabase : RoomDatabase() {
                 ZirakDatabase::class.java,
                 "zirak_local.db",
               )
-              .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+              .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
               .build()
               .also { instance = it }
         }

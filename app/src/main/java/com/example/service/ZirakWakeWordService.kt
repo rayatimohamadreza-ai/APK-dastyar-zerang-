@@ -66,6 +66,7 @@ class ZirakWakeWordService : Service() {
   private var isStopping = false
   private var restartScheduled = false
   private var lastWakeTriggerAtMs = 0L
+  private var activeRecognitionSessionId = 0L
 
   override fun onCreate() {
     super.onCreate()
@@ -81,14 +82,22 @@ class ZirakWakeWordService : Service() {
       }
     }
     serviceScope.launch {
-      LiveConversationCoordinator.isLiveSessionActive.collect { liveActive ->
+      LiveConversationCoordinator.shouldPauseWakeWord.collect { pauseRequested ->
         if (isStopping) return@collect
-        if (liveActive) {
+        if (pauseRequested) {
+          restartScheduled = false
+          mainHandler.removeCallbacksAndMessages(null)
           destroyRecognizer()
+          val pausedReason =
+            if (LiveConversationCoordinator.isLiveSessionActive.value) {
+              "مکالمه زنده فعال است؛ شنود بیدارباش موقتاً مکث شد"
+            } else {
+              "میکروفون در اختیار بخش صوتی است؛ شنود بیدارباش موقتاً مکث شد"
+            }
           WakeWordServiceBus.update {
             it.copy(
               isListeningForWakeWord = false,
-              statusTextFa = "مکالمه زنده فعال است؛ شنود بیدارباش موقتاً مکث شد",
+              statusTextFa = pausedReason,
             )
           }
         } else if (WakeWordServiceBus.state.value.isServiceRunning) {
@@ -127,7 +136,23 @@ class ZirakWakeWordService : Service() {
         0
       }
 
-    ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), fgType)
+    val fgStarted =
+      runCatching {
+          ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), fgType)
+          true
+        }
+        .getOrDefault(false)
+    if (!fgStarted) {
+      WakeWordServiceBus.update {
+        it.copy(
+          isServiceRunning = false,
+          isListeningForWakeWord = false,
+          errorMessage = "سیستم اجازه اجرای سرویس پس‌زمینه را نداد؛ لطفاً تنظیمات باتری را بررسی کنید.",
+        )
+      }
+      stopSelf()
+      return START_NOT_STICKY
+    }
 
     isStopping = false
     WakeWordServiceBus.update {
@@ -138,19 +163,19 @@ class ZirakWakeWordService : Service() {
       )
     }
 
-    if (!LiveConversationCoordinator.isLiveSessionActive.value) {
+    if (!LiveConversationCoordinator.shouldPauseWakeWord.value) {
       scheduleListenCycle(delayMs = 250L)
     }
     return START_STICKY
   }
 
   private fun scheduleListenCycle(delayMs: Long) {
-    if (isStopping || restartScheduled) return
+    if (isStopping || restartScheduled || LiveConversationCoordinator.shouldPauseWakeWord.value) return
     restartScheduled = true
     mainHandler.postDelayed(
       {
         restartScheduled = false
-        if (!isStopping && !LiveConversationCoordinator.isLiveSessionActive.value) {
+        if (!isStopping && !LiveConversationCoordinator.shouldPauseWakeWord.value) {
           startWakeRecognition()
         }
       },
@@ -159,7 +184,7 @@ class ZirakWakeWordService : Service() {
   }
 
   private fun startWakeRecognition() {
-    if (isStopping || LiveConversationCoordinator.isLiveSessionActive.value) return
+    if (isStopping || LiveConversationCoordinator.shouldPauseWakeWord.value) return
     if (!SpeechRecognizer.isRecognitionAvailable(this)) {
       WakeWordServiceBus.update {
         it.copy(
@@ -172,12 +197,14 @@ class ZirakWakeWordService : Service() {
     }
 
     destroyRecognizer()
+    val sessionId = ++activeRecognitionSessionId
     val sr = SpeechRecognizer.createSpeechRecognizer(applicationContext)
     recognizer = sr
 
     sr.setRecognitionListener(
       object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
+          if (sessionId != activeRecognitionSessionId) return
           WakeWordServiceBus.update {
             it.copy(
               isListeningForWakeWord = true,
@@ -194,10 +221,12 @@ class ZirakWakeWordService : Service() {
         override fun onBufferReceived(buffer: ByteArray?) {}
 
         override fun onEndOfSpeech() {
+          if (sessionId != activeRecognitionSessionId) return
           WakeWordServiceBus.update { it.copy(isListeningForWakeWord = false) }
         }
 
         override fun onError(error: Int) {
+          if (sessionId != activeRecognitionSessionId) return
           WakeWordServiceBus.update { it.copy(isListeningForWakeWord = false) }
           when (error) {
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
@@ -209,11 +238,22 @@ class ZirakWakeWordService : Service() {
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> scheduleListenCycle(delayMs = 1500L)
             SpeechRecognizer.ERROR_NO_MATCH,
             SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> scheduleListenCycle(delayMs = 650L)
+            12,
+            13 -> {
+              WakeWordServiceBus.update {
+                it.copy(
+                  statusTextFa = "بسته زبان فارسی تشخیص گفتار در دسترس نیست؛ بررسی مجدد...",
+                )
+              }
+              scheduleListenCycle(delayMs = 5000L)
+            }
+            SpeechRecognizer.ERROR_AUDIO -> scheduleListenCycle(delayMs = 3500L)
             else -> scheduleListenCycle(delayMs = 1800L)
           }
         }
 
         override fun onResults(results: Bundle?) {
+          if (sessionId != activeRecognitionSessionId) return
           WakeWordServiceBus.update { it.copy(isListeningForWakeWord = false) }
           val text =
             results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
@@ -229,6 +269,7 @@ class ZirakWakeWordService : Service() {
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
+          if (sessionId != activeRecognitionSessionId) return
           val partial =
             partialResults
               ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -249,6 +290,7 @@ class ZirakWakeWordService : Service() {
 
     val intent =
       Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fa-IR")
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "fa-IR")
@@ -258,8 +300,10 @@ class ZirakWakeWordService : Service() {
       }
     runCatching { sr.startListening(intent) }
       .onFailure {
-        WakeWordServiceBus.update { it.copy(isListeningForWakeWord = false) }
-        scheduleListenCycle(delayMs = 1500L)
+        if (sessionId == activeRecognitionSessionId) {
+          WakeWordServiceBus.update { it.copy(isListeningForWakeWord = false) }
+          scheduleListenCycle(delayMs = 1500L)
+        }
       }
   }
 
@@ -268,6 +312,7 @@ class ZirakWakeWordService : Service() {
     val now = System.currentTimeMillis()
     if (now - lastWakeTriggerAtMs < 2500L) return
     lastWakeTriggerAtMs = now
+    activeRecognitionSessionId++
     destroyRecognizer()
     val followUp = WakeWordMatcher.extractFollowUpCommand(fullTranscript, matchedPhrase)
     WakeWordServiceBus.update {
@@ -282,7 +327,7 @@ class ZirakWakeWordService : Service() {
       WakeWordTriggerEvent(
         matchedPhrase = matchedPhrase,
         followUpCommand = followUp,
-        timestampMs = System.currentTimeMillis(),
+        timestampMs = now,
       )
     )
 
@@ -295,8 +340,39 @@ class ZirakWakeWordService : Service() {
           putExtra(EXTRA_WAKE_FOLLOW_UP, followUp)
         }
       }
-    runCatching { startActivity(openIntent) }
+    val startedDirect = runCatching { startActivity(openIntent); true }.getOrDefault(false)
+    if (!startedDirect) {
+      postWakeTriggerAlertNotification(matchedPhrase, openIntent)
+    }
     refreshNotification(wakeAlert = "فرمان «$matchedPhrase» شنیده شد — برای مکالمه زنده لمس کنید")
+    // Keep standby cycle resilient if LiveConversation doesn't take over (e.g. background launch blocked)
+    if (!LiveConversationCoordinator.shouldPauseWakeWord.value) {
+      scheduleListenCycle(delayMs = 4500L)
+    }
+  }
+
+  private fun postWakeTriggerAlertNotification(matchedPhrase: String, openIntent: Intent) {
+    val pending =
+      PendingIntent.getActivity(
+        this,
+        103,
+        openIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    val alertNotification =
+      NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+        .setSmallIcon(R.drawable.ic_stat_zirak_mic)
+        .setContentTitle("دستیار زرنگ آماده صحبت است")
+        .setContentText("فرمان «$matchedPhrase» شنیده شد؛ برای شروع مکالمه زنده لمس کنید.")
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setCategory(NotificationCompat.CATEGORY_CALL)
+        .setAutoCancel(true)
+        .setContentIntent(pending)
+        .build()
+    runCatching {
+      val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      manager.notify(ALERT_NOTIFICATION_ID, alertNotification)
+    }
   }
 
   private fun destroyRecognizer() {
@@ -352,13 +428,24 @@ class ZirakWakeWordService : Service() {
           description = "نمایش شفاف وضعیت فعال بودن میکروفون برای تشخیص فرمان بیدارباش"
           setShowBadge(false)
         }
+      val alertChannel =
+        NotificationChannel(
+          ALERT_CHANNEL_ID,
+          "هشدار تشخیص بیدارباش",
+          NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+          description = "باز کردن سریع مکالمه زنده هنگام تشخیص فرمان صوتی در پس‌زمینه"
+        }
       manager.createNotificationChannel(channel)
+      manager.createNotificationChannel(alertChannel)
     }
   }
 
   private fun refreshNotification(wakeAlert: String? = null) {
-    val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    manager.notify(NOTIFICATION_ID, buildNotification(wakeAlert))
+    runCatching {
+      val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      manager.notify(NOTIFICATION_ID, buildNotification(wakeAlert))
+    }
   }
 
   private fun buildNotification(customBody: String? = null): Notification {
@@ -404,7 +491,9 @@ class ZirakWakeWordService : Service() {
 
   companion object {
     const val CHANNEL_ID = "zirak_wake_word_channel"
+    const val ALERT_CHANNEL_ID = "zirak_wake_alert_channel"
     const val NOTIFICATION_ID = 4041
+    const val ALERT_NOTIFICATION_ID = 4042
     const val ACTION_START_SERVICE = "com.rayati.zirak.action.START_WAKE_WORD"
     const val ACTION_STOP_SERVICE = "com.rayati.zirak.action.STOP_WAKE_WORD"
     const val EXTRA_OPEN_LIVE_TALK = "extra_open_live_talk"

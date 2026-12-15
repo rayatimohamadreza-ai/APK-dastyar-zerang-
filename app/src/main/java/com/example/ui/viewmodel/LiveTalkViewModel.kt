@@ -18,6 +18,7 @@ import com.example.model.AiEngineMode
 import com.example.model.ApiProfileUi
 import com.example.model.KeylessPublicCatalog
 import com.example.model.LiveConversationPhase
+import com.example.model.PersianResponseSpeedMode
 import com.example.model.PersianVoiceProfiles
 import com.example.model.TtsDiagnostics
 import com.example.model.TtsPlaybackStatus
@@ -44,7 +45,7 @@ data class LiveTalkUiState(
   val messages: List<ChatMessageEntity> = emptyList(),
   val activeProfile: ApiProfileUi? = null,
   val hasAnyProfile: Boolean = true,
-  val activeModelLabel: String = "Gemini داخلی • gemini-3.8-flash",
+  val activeModelLabel: String = "Gemini داخلی • ${com.example.model.BuiltInGeminiCatalog.DEFAULT_TEXT_MODEL}",
   val settings: ZirakSettingsData = ZirakSettingsData(),
   val selectedVoiceProfile: VoiceProfile = PersianVoiceProfiles.all.first(),
   val sttState: SttUiState = SttUiState(),
@@ -143,8 +144,7 @@ class LiveTalkViewModel(
           conversationId = convId,
           messages = msgs,
           activeProfile = activeProfile,
-          hasAnyProfile =
-            settings.aiEngineMode != AiEngineMode.CUSTOM_PROFILE || profiles.isNotEmpty(),
+          hasAnyProfile = true,
           activeModelLabel = modelLabel,
           settings = settings,
           selectedVoiceProfile = voiceProfile,
@@ -172,39 +172,62 @@ class LiveTalkViewModel(
           if (status == TtsPlaybackStatus.LOADING || status == TtsPlaybackStatus.SPEAKING) {
             seenSpeakingStartForCurrentReply = true
           } else if (status == TtsPlaybackStatus.IDLE && seenSpeakingStartForCurrentReply) {
-            seenSpeakingStartForCurrentReply = false
-            bargeInMonitor.stop()
-            bargeInHardwareActiveFlow.value = false
-            if (uiState.value.settings.autoResumeAfterTts) {
-              statusHintFlow.value = "پاسخ تمام شد؛ دوباره گوش می‌دهم..."
-              scheduleNextListenCycle(delayMs = 450L)
-            } else {
-              phaseFlow.value = LiveConversationPhase.PAUSED
-              statusHintFlow.value = "پاسخ تمام شد؛ برای ادامه شنیدن دکمه ادامه را بزنید."
-              LiveConversationCoordinator.setLiveSessionActive(false)
-            }
+            handleTtsPlaybackCompleted()
           }
         }
       }
     }
   }
 
+  private fun handleTtsPlaybackCompleted() {
+    seenSpeakingStartForCurrentReply = false
+    loopJob?.cancel()
+    loopJob =
+      viewModelScope.launch {
+        bargeInMonitor.stopAndWait()
+        bargeInHardwareActiveFlow.value = false
+        if (phaseFlow.value != LiveConversationPhase.SPEAKING) return@launch
+        if (uiState.value.settings.autoResumeAfterTts) {
+          statusHintFlow.value = "پاسخ تمام شد؛ دوباره گوش می‌دهم..."
+          delay(320L)
+          if (
+            phaseFlow.value != LiveConversationPhase.IDLE &&
+              phaseFlow.value != LiveConversationPhase.PAUSED
+          ) {
+            beginListeningTurn()
+          }
+        } else {
+          phaseFlow.value = LiveConversationPhase.PAUSED
+          statusHintFlow.value = "پاسخ تمام شد؛ برای ادامه شنیدن دکمه ادامه را بزنید."
+          LiveConversationCoordinator.setLiveSessionActive(false)
+        }
+      }
+  }
+
   fun startLiveSession(initialFollowUpCommand: String? = null) {
     errorMessageFlow.value = null
+    seenSpeakingStartForCurrentReply = false
+    loopJob?.cancel()
+    thinkingJob?.cancel()
     LiveConversationCoordinator.setLiveSessionActive(true)
     ttsManager.stop()
-    bargeInMonitor.stop()
     bargeInHardwareActiveFlow.value = false
 
     val followUp = initialFollowUpCommand?.trim().orEmpty()
     if (followUp.isNotEmpty()) {
+      bargeInMonitor.stop()
       processRecognizedTurn(followUp)
     } else {
-      beginListeningTurn()
+      loopJob =
+        viewModelScope.launch {
+          bargeInMonitor.stopAndWait()
+          beginListeningTurn()
+        }
     }
   }
 
   fun pauseLiveSession() {
+    seenSpeakingStartForCurrentReply = false
     loopJob?.cancel()
     thinkingJob?.cancel()
     sttManager.cancelListening()
@@ -218,11 +241,18 @@ class LiveTalkViewModel(
 
   fun resumeLiveSession() {
     errorMessageFlow.value = null
+    seenSpeakingStartForCurrentReply = false
     LiveConversationCoordinator.setLiveSessionActive(true)
-    beginListeningTurn()
+    loopJob?.cancel()
+    loopJob =
+      viewModelScope.launch {
+        bargeInMonitor.stopAndWait()
+        beginListeningTurn()
+      }
   }
 
   fun stopLiveSession() {
+    seenSpeakingStartForCurrentReply = false
     loopJob?.cancel()
     thinkingJob?.cancel()
     sttManager.cancelListening()
@@ -239,14 +269,24 @@ class LiveTalkViewModel(
     if (phaseFlow.value == LiveConversationPhase.SPEAKING) {
       bargeInCountFlow.value = bargeInCountFlow.value + 1
     }
+    seenSpeakingStartForCurrentReply = false
     loopJob?.cancel()
     thinkingJob?.cancel()
     ttsManager.stop()
-    bargeInMonitor.stop()
-    bargeInHardwareActiveFlow.value = false
     LiveConversationCoordinator.setLiveSessionActive(true)
     statusHintFlow.value = "پاسخ قطع شد؛ در حال گوش دادن به شما..."
-    beginListeningTurn()
+    loopJob =
+      viewModelScope.launch {
+        bargeInMonitor.stopAndWait()
+        bargeInHardwareActiveFlow.value = false
+        delay(150L)
+        if (
+          phaseFlow.value != LiveConversationPhase.IDLE &&
+            phaseFlow.value != LiveConversationPhase.PAUSED
+        ) {
+          beginListeningTurn()
+        }
+      }
   }
 
   fun startNewLiveConversation() {
@@ -391,17 +431,28 @@ class LiveTalkViewModel(
         try {
           val outcome =
             when (engineMode) {
-              AiEngineMode.BUILT_IN_GEMINI ->
+              AiEngineMode.BUILT_IN_GEMINI -> {
+                val liveSpeed =
+                  if (current.settings.responseSpeedMode == PersianResponseSpeedMode.DEEP) {
+                    PersianResponseSpeedMode.DEEP
+                  } else {
+                    PersianResponseSpeedMode.FAST
+                  }
                 aiRepository.sendBuiltInGeminiCompletion(
                   conversationId = convId,
                   modelId = builtInModel,
                   smartMemoryEnabled = current.settings.smartMemoryEnabled,
+                  enableWebSearch = current.settings.builtInWebSearchEnabled,
+                  speedMode = liveSpeed,
+                  spokenReplyMode = true,
                 )
+              }
               AiEngineMode.KEYLESS_PUBLIC ->
                 aiRepository.sendKeylessCompletion(
                   conversationId = convId,
                   modelId = keylessModel,
                   smartMemoryEnabled = current.settings.smartMemoryEnabled,
+                  spokenReplyMode = true,
                 )
               AiEngineMode.CUSTOM_PROFILE ->
                 aiRepository.sendChatCompletion(
@@ -454,8 +505,18 @@ class LiveTalkViewModel(
                 phaseFlow.value = LiveConversationPhase.PAUSED
                 LiveConversationCoordinator.setLiveSessionActive(false)
               }
-            } else if (latestSettings.bargeInEnabled) {
-              startBargeInMonitor(latestSettings.bargeInSensitivity)
+            } else {
+              when (ttsManager.playbackStatus.value) {
+                TtsPlaybackStatus.LOADING,
+                TtsPlaybackStatus.SPEAKING -> {
+                  seenSpeakingStartForCurrentReply = true
+                  if (latestSettings.bargeInEnabled) {
+                    startBargeInMonitor(latestSettings.bargeInSensitivity)
+                  }
+                }
+                TtsPlaybackStatus.IDLE -> handleTtsPlaybackCompleted()
+                TtsPlaybackStatus.PAUSED -> Unit
+              }
             }
           } else {
             statusHintFlow.value = "پاسخ متنی ثبت شد؛ دوباره گوش می‌دهم..."

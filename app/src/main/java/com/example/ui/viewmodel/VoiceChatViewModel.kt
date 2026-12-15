@@ -34,7 +34,7 @@ data class VoiceChatUiState(
   val messages: List<ChatMessageEntity> = emptyList(),
   val activeProfile: ApiProfileUi? = null,
   val hasAnyProfile: Boolean = true,
-  val activeModelLabel: String = "Gemini داخلی • gemini-3.8-flash",
+  val activeModelLabel: String = "Gemini داخلی • ${com.example.model.BuiltInGeminiCatalog.DEFAULT_TEXT_MODEL}",
   val settings: ZirakSettingsData = ZirakSettingsData(),
   val selectedVoiceProfile: VoiceProfile = PersianVoiceProfiles.all.first(),
   val sttState: SttUiState = SttUiState(),
@@ -115,8 +115,7 @@ class VoiceChatViewModel(
           conversationId = convId,
           messages = msgs,
           activeProfile = activeProfile,
-          hasAnyProfile =
-            settings.aiEngineMode != AiEngineMode.CUSTOM_PROFILE || profiles.isNotEmpty(),
+          hasAnyProfile = true,
           activeModelLabel = modelLabel,
           settings = settings,
           selectedVoiceProfile = voiceProfile,
@@ -146,7 +145,8 @@ class VoiceChatViewModel(
   fun startVoiceRecording() {
     ttsManager.stop()
     sttManager.clearError()
-    sttManager.startListening { recognizedText ->
+    val silenceMs = uiState.value.settings.liveSilenceTimeoutMs.toLong()
+    sttManager.startListening(completeSilenceLengthMs = silenceMs) { recognizedText ->
       editableTranscriptFlow.value = recognizedText
       if (uiState.value.settings.autoSendVoiceTranscript) {
         sendRecognizedText(recognizedText)
@@ -204,12 +204,16 @@ class VoiceChatViewModel(
                   conversationId = convId,
                   modelId = builtInModel,
                   smartMemoryEnabled = current.settings.smartMemoryEnabled,
+                  enableWebSearch = current.settings.builtInWebSearchEnabled,
+                  speedMode = current.settings.responseSpeedMode,
+                  spokenReplyMode = current.settings.autoSpeakVoiceReplies,
                 )
               AiEngineMode.KEYLESS_PUBLIC ->
                 aiRepository.sendKeylessCompletion(
                   conversationId = convId,
                   modelId = keylessModel,
                   smartMemoryEnabled = current.settings.smartMemoryEnabled,
+                  spokenReplyMode = current.settings.autoSpeakVoiceReplies,
                 )
               AiEngineMode.CUSTOM_PROFILE ->
                 aiRepository.sendChatCompletion(

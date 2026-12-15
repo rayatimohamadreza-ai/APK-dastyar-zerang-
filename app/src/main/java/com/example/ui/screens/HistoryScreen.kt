@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.net.Uri
+import androidx.core.net.toUri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -146,7 +147,7 @@ fun HistoryScreen(
   var showExportBackupDialog by remember { mutableStateOf(false) }
   var pendingExportPassphrase by rememberSaveable { mutableStateOf<String?>(null) }
   var pendingImportUriString by rememberSaveable { mutableStateOf<String?>(null) }
-  val pendingImportUri = pendingImportUriString?.let { runCatching { Uri.parse(it) }.getOrNull() }
+  val pendingImportUri = pendingImportUriString?.let { runCatching { it.toUri() }.getOrNull() }
 
   val primary = MaterialTheme.colorScheme.primary
   val clipboardManager = LocalClipboardManager.current
@@ -292,7 +293,10 @@ fun HistoryScreen(
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.weight(1f),
               )
-              IconButton(onClick = onClearBackupStatus) {
+              IconButton(
+                onClick = onClearBackupStatus,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
                 Icon(Icons.Rounded.Close, contentDescription = "بستن پیام پشتیبان")
               }
             }
@@ -673,7 +677,10 @@ private fun GeneratedImagesArchiveTab(
               style = MaterialTheme.typography.bodySmall,
               modifier = Modifier.weight(1f),
             )
-            IconButton(onClick = onClearStatus) {
+            IconButton(
+              onClick = onClearStatus,
+              modifier = Modifier.minimumInteractiveComponentSize(),
+            ) {
               Icon(Icons.Rounded.Close, contentDescription = "بستن")
             }
           }
@@ -774,13 +781,22 @@ private fun GeneratedImagesArchiveTab(
               )
             }
             Column(horizontalAlignment = Alignment.End) {
-              IconButton(onClick = { onSaveToGallery(img) }) {
+              IconButton(
+                onClick = { onSaveToGallery(img) },
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
                 Icon(Icons.Rounded.Download, contentDescription = "ذخیره در گالری", tint = accentColor)
               }
-              IconButton(onClick = { onShareImage(img) }) {
+              IconButton(
+                onClick = { onShareImage(img) },
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
                 Icon(Icons.Rounded.Share, contentDescription = "اشتراک", tint = accentColor)
               }
-              IconButton(onClick = { onDeleteImage(img) }) {
+              IconButton(
+                onClick = { onDeleteImage(img) },
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
                 Icon(Icons.Rounded.Delete, contentDescription = "حذف", tint = NeonError)
               }
             }
@@ -1073,10 +1089,16 @@ private fun SmartMemoryTab(
               modifier = Modifier.fillMaxWidth(),
               horizontalArrangement = Arrangement.End,
             ) {
-              IconButton(onClick = { onEditFact(fact) }) {
+              IconButton(
+                onClick = { onEditFact(fact) },
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
                 Icon(Icons.Rounded.Edit, contentDescription = "ویرایش حافظه", tint = accentColor)
               }
-              IconButton(onClick = { onDeleteFact(fact.id) }) {
+              IconButton(
+                onClick = { onDeleteFact(fact.id) },
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
                 Icon(Icons.Rounded.Delete, contentDescription = "حذف حافظه", tint = NeonError)
               }
             }

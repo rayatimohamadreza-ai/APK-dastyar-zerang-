@@ -1,8 +1,11 @@
 package com.example
 
 import android.media.AudioManager
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import com.example.audio.DeviceTtsEnvironmentHelper
+import com.example.audio.LiveConversationCoordinator
+import com.example.audio.PersianSttManager
 import com.example.audio.PersianTtsManager
 import com.example.audio.TtsDiagnosticsRecorder
 import com.example.audio.WavAudioUtils
@@ -20,7 +23,7 @@ import com.example.model.AiEngineMode
 import com.example.model.AiProviderType
 import com.example.model.AssistantSectionId
 import com.example.model.BuiltInGeminiCatalog
-import com.example.model.CapturedNotificationItem
+import com.example.model.ChatGroundingPayload
 import com.example.model.FeatureStageRoute
 import com.example.model.ImageAspectRatio
 import com.example.model.ImagePromptBuilder
@@ -30,8 +33,10 @@ import com.example.model.MediaAction
 import com.example.model.ModelCategory
 import com.example.model.ParsedPhoneCommand
 import com.example.model.PersianPromptLibraryCatalog
+import com.example.model.PersianResponseSpeedMode
 import com.example.model.PersianVoiceProfiles
 import com.example.model.PhoneCommandParser
+import com.example.model.PhoneCommandTab
 import com.example.model.PromptCategory
 import com.example.model.PromptTemplateItem
 import com.example.model.TtsDiagnosticCategory
@@ -45,6 +50,7 @@ import com.example.model.VoiceGender
 import com.example.model.VoicePlaybackSource
 import com.example.model.WakeWordMatcher
 import com.example.model.WakeWordMode
+import com.example.model.WebGroundingSource
 import com.example.model.ZirakSectionsCatalog
 import com.example.security.BackupConversation
 import com.example.security.BackupMemoryFact
@@ -52,14 +58,16 @@ import com.example.security.BackupMessage
 import com.example.security.EncryptedBackupManager
 import com.example.security.KeystoreCryptoManager
 import com.example.security.ZirakBackupPayload
+import com.example.ui.viewmodel.TextChatViewModel
 import com.example.security.ZirakEncryptedEnvelope
-import com.example.service.ZirakNotificationStore
 import com.example.service.ZirakTtsService
 import com.example.ui.components.BottomNavTab
 import com.example.ui.components.NeonVisualizerStyle
 import com.example.ui.components.VisualizerVoiceState
 import com.example.ui.theme.NeonAccent
 import com.example.ui.viewmodel.HomeViewModel
+import com.example.ui.viewmodel.LiveTalkUiState
+import com.example.ui.viewmodel.VoiceChatUiState
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -233,7 +241,13 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun phoneCommandParser_handlesPersianCommandsAndOfflineNotificationSummary() {
+  fun phoneCommandParser_handlesPersianCommandsAndTabsSafely() {
+    assertEquals(
+      listOf(PhoneCommandTab.SMS_COMMAND, PhoneCommandTab.ALARM_MEDIA, PhoneCommandTab.APPS),
+      PhoneCommandTab.entries,
+    )
+    assertEquals("17:45", PhoneCommandParser.normalizeDigits("۱۷:۴۵"))
+
     val alarm = PhoneCommandParser.parse("ساعت ۷:۳۰ شب آلارم بذار برای ورزش")
     assertTrue(alarm is ParsedPhoneCommand.SetAlarm)
     alarm as ParsedPhoneCommand.SetAlarm
@@ -276,24 +290,8 @@ class ExampleUnitTest {
     assertTrue(app is ParsedPhoneCommand.LaunchApp)
     assertEquals("واتساپ", (app as ParsedPhoneCommand.LaunchApp).appQuery)
 
-    val notif = PhoneCommandParser.parse("اعلان‌ها رو بخون")
-    assertEquals(ParsedPhoneCommand.ReadNotifications, notif)
-
-    val summary =
-      ZirakNotificationStore.buildOfflineSummary(
-        listOf(
-          CapturedNotificationItem(
-            key = "k1",
-            packageName = "com.whatsapp",
-            appName = "WhatsApp",
-            title = "علی",
-            text = "سلام کجایی؟",
-            timestampMs = 1L,
-          )
-        )
-      )
-    assertTrue(summary.contains("WhatsApp"))
-    assertTrue(summary.contains("سلام کجایی؟"))
+    assertTrue(VoiceChatUiState().hasAnyProfile)
+    assertTrue(LiveTalkUiState().hasAnyProfile)
   }
 
   @Test
@@ -575,12 +573,17 @@ class ExampleUnitTest {
 
   @Test
   fun builtInGeminiCatalog_and_imageSupport_useCurrentModelsOnly() {
-    assertEquals("gemini-3.8-flash", BuiltInGeminiCatalog.DEFAULT_TEXT_MODEL)
+    assertEquals("gemini-4-hydrogen", BuiltInGeminiCatalog.DEFAULT_TEXT_MODEL)
+    assertEquals("gemini-3.5-flash-lite", BuiltInGeminiCatalog.LITE_TEXT_MODEL)
+    assertEquals("gemini-3.8-flash", BuiltInGeminiCatalog.FLASH_TEXT_MODEL)
+    assertEquals("gemini-4-argon", BuiltInGeminiCatalog.REASONING_TEXT_MODEL)
     assertEquals("gemini-nano-banana-2.1", BuiltInGeminiCatalog.DEFAULT_IMAGE_MODEL)
     assertEquals("gemini-3.1-flash-tts-preview", BuiltInGeminiCatalog.DEFAULT_TTS_MODEL)
 
-    assertEquals("gemini-3.8-flash", BuiltInGeminiCatalog.normalizeTextModel(null))
-    assertEquals("gemini-3.8-flash", BuiltInGeminiCatalog.normalizeTextModel("gemini-2.5-flash"))
+    assertEquals(4, BuiltInGeminiCatalog.textModels.size)
+    assertEquals("gemini-4-hydrogen", BuiltInGeminiCatalog.normalizeTextModel(null))
+    assertEquals("gemini-4-hydrogen", BuiltInGeminiCatalog.normalizeTextModel("gemini-2.5-flash"))
+    assertEquals("gemini-3.5-flash-lite", BuiltInGeminiCatalog.normalizeTextModel("gemini-3.5-flash-lite"))
     assertEquals("gemini-4-argon", BuiltInGeminiCatalog.normalizeTextModel("gemini-4-argon"))
 
     assertEquals("gemini-nano-banana-2.1", BuiltInGeminiCatalog.normalizeImageModel("unknown"))
@@ -596,6 +599,60 @@ class ExampleUnitTest {
         BuiltInGeminiCatalog.imageModels.map { it.modelId } +
         builtInImgSupport.suggestedModels.map { it.modelId }
     assertTrue(allIds.none { id -> deprecatedPrefixes.any { prefix -> id.contains(prefix) } })
+  }
+
+  @Test
+  fun googleSearchGroundingPayload_speedModes_and_persianPromptWorkProperly() {
+    assertEquals(PersianResponseSpeedMode.FAST, PersianResponseSpeedMode.fromId("fast"))
+    assertEquals(PersianResponseSpeedMode.BALANCED, PersianResponseSpeedMode.fromId(null))
+    assertEquals(PersianResponseSpeedMode.DEEP, PersianResponseSpeedMode.fromId("deep"))
+
+    val defaultSettings = ZirakSettingsData()
+    assertTrue(defaultSettings.builtInWebSearchEnabled)
+    assertEquals(PersianResponseSpeedMode.BALANCED, defaultSettings.responseSpeedMode)
+    assertEquals("gemini-4-hydrogen", defaultSettings.builtInGeminiModelId)
+
+    assertNull(ChatGroundingPayload.encode(null))
+    assertNull(ChatGroundingPayload.encode(ChatGroundingPayload()))
+
+    val samplePayload =
+      ChatGroundingPayload(
+        searchQueries = listOf("قیمت طلا امروز", "نرخ دلار تهران"),
+        sources =
+          listOf(
+            WebGroundingSource(
+              title = "خبرگزاری اقتصادی",
+              uri = "https://example.com/gold",
+              domain = "example.com",
+            )
+          ),
+        searchEntryPointHtml = "<div class='chip'>Google Search</div>",
+        usedWebSearch = true,
+      )
+    val encoded = ChatGroundingPayload.encode(samplePayload)
+    assertNotNull(encoded)
+    val decoded = ChatGroundingPayload.decode(encoded)
+    assertEquals(samplePayload, decoded)
+    assertNull(ChatGroundingPayload.decode("not-valid-json"))
+
+    val fastGroundedPrompt =
+      AiRepository.buildPersianSystemPrompt(
+        facts = emptyList(),
+        webSearchEnabled = true,
+        speedMode = PersianResponseSpeedMode.FAST,
+      )
+    assertTrue(fastGroundedPrompt.contains("جستجوی آنلاین گوگل"))
+    assertTrue(fastGroundedPrompt.contains("فوق‌سریع"))
+    assertTrue(fastGroundedPrompt.contains("فارسی"))
+
+    val deepOfflinePrompt =
+      AiRepository.buildPersianSystemPrompt(
+        facts = emptyList(),
+        webSearchEnabled = false,
+        speedMode = PersianResponseSpeedMode.DEEP,
+      )
+    assertTrue(deepOfflinePrompt.contains("تحلیل کامل"))
+    assertFalse(deepOfflinePrompt.contains("امکان جستجوی آنلاین گوگل برای تو فعال است"))
   }
 
   @Test
@@ -638,9 +695,11 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun databaseV4Migration_and_attachmentHelpers_behaveSafely() {
+  fun databaseV4AndV5Migrations_and_attachmentHelpers_behaveSafely() {
     assertEquals(3, ZirakDatabase.MIGRATION_3_4.startVersion)
     assertEquals(4, ZirakDatabase.MIGRATION_3_4.endVersion)
+    assertEquals(4, ZirakDatabase.MIGRATION_4_5.startVersion)
+    assertEquals(5, ZirakDatabase.MIGRATION_4_5.endVersion)
 
     val pdfMsg =
       ChatMessageEntity(
@@ -775,5 +834,119 @@ class ExampleUnitTest {
     assertEquals(TtsSelfTestPhase.IDLE, TtsSelfTestReport().phase)
     assertNotNull(TtsDiagnosticsRoute)
     assertEquals(0, TtsRuntimeTelemetry().speakerSwitchCount)
+  }
+
+  @Test
+  fun sttErrorMapping_ttsMarkdownCleaning_and_builtInFallbackEligibility_workCleanly() {
+    val markdownInput =
+      "## خلاصه خبر\n- **نکته اول**: [مشاهده منبع](https://example.com/news) عالی بود.\n* نکته دوم `کد` بدون لینک https://test.ir/123 است."
+    val cleanedChunks = PersianTtsManager.splitIntoSpeechChunks(markdownInput)
+    assertTrue(cleanedChunks.isNotEmpty())
+    val joined = cleanedChunks.joinToString(" ")
+    assertFalse(joined.contains("https://"))
+    assertFalse(joined.contains("**"))
+    assertFalse(joined.contains("##"))
+    assertFalse(joined.contains("`"))
+    assertTrue(joined.contains("مشاهده منبع"))
+
+    assertTrue(
+      PersianSttManager.mapSpeechErrorMessageFa(SpeechRecognizer.ERROR_AUDIO).contains("میکروفون")
+    )
+    assertTrue(
+      PersianSttManager.mapSpeechErrorMessageFa(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS)
+        .contains("مجوز")
+    )
+    assertTrue(
+      PersianSttManager.mapSpeechErrorMessageFa(SpeechRecognizer.ERROR_NETWORK).contains("شبکه")
+    )
+    assertTrue(PersianSttManager.mapSpeechErrorMessageFa(12).contains("فارسی"))
+    assertTrue(PersianSttManager.mapSpeechErrorMessageFa(13).contains("فارسی"))
+
+    val spokenPrompt =
+      AiRepository.buildPersianSystemPrompt(
+        facts = emptyList(),
+        webSearchEnabled = true,
+        speedMode = PersianResponseSpeedMode.FAST,
+        spokenReplyMode = true,
+      )
+    assertTrue(spokenPrompt.contains("صدای دستیار"))
+    assertTrue(spokenPrompt.contains("فوق‌سریع"))
+    assertTrue(spokenPrompt.contains("جستجوی آنلاین گوگل"))
+
+    assertTrue(
+      AiRepository.isBuiltInQuotaOrBillingError(
+        IllegalStateException("خطا", RuntimeException("HTTP 429 resource_exhausted quota exceeded"))
+      )
+    )
+    assertTrue(
+      AiRepository.isBuiltInQuotaOrBillingError(
+        IllegalStateException("نیازمند فعال‌سازی پلن Blaze در Firebase")
+      )
+    )
+    assertTrue(
+      AiRepository.isBuiltInQuotaOrBillingError(
+        IllegalStateException("سهمیه درخواست آنلاین موقتاً پر شده است.")
+      )
+    )
+    assertFalse(
+      AiRepository.isBuiltInQuotaOrBillingError(
+        IllegalStateException("خطای احراز هویت Firebase App Check (403)")
+      )
+    )
+    assertFalse(
+      AiRepository.isBuiltInQuotaOrBillingError(
+        IllegalStateException("اتصال اینترنت برقرار نیست")
+      )
+    )
+
+    LiveConversationCoordinator.setLiveSessionActive(true)
+    assertTrue(LiveConversationCoordinator.isLiveSessionActive.value)
+    LiveConversationCoordinator.setLiveSessionActive(false)
+    assertFalse(LiveConversationCoordinator.isLiveSessionActive.value)
+  }
+
+  @Test
+  fun micCoordinatorMultiOwner_keylessFailoverCandidates_and_streamLabelFormatting() {
+    LiveConversationCoordinator.resetForTest()
+    assertFalse(LiveConversationCoordinator.shouldPauseWakeWord.value)
+
+    LiveConversationCoordinator.setMicOwnerActive("stt_manager", true)
+    assertTrue(LiveConversationCoordinator.shouldPauseWakeWord.value)
+    assertFalse(LiveConversationCoordinator.isLiveSessionActive.value)
+
+    LiveConversationCoordinator.setMicOwnerActive("center_voice_record", true)
+    LiveConversationCoordinator.setMicOwnerActive("stt_manager", false)
+    assertTrue(LiveConversationCoordinator.shouldPauseWakeWord.value)
+
+    LiveConversationCoordinator.setLiveSessionActive(true)
+    LiveConversationCoordinator.setMicOwnerActive("center_voice_record", false)
+    assertTrue(LiveConversationCoordinator.shouldPauseWakeWord.value)
+    assertTrue(LiveConversationCoordinator.isLiveSessionActive.value)
+
+    LiveConversationCoordinator.setLiveSessionActive(false)
+    assertFalse(LiveConversationCoordinator.shouldPauseWakeWord.value)
+
+    val deepseekFirst = KeylessPublicCatalog.buildFailoverCandidates("deepseek")
+    assertEquals("deepseek", deepseekFirst.first())
+    assertEquals(KeylessPublicCatalog.chatModels.size, deepseekFirst.size)
+    assertTrue(deepseekFirst.containsAll(listOf("openai", "deepseek", "mistral", "qwen-coder")))
+
+    val unknownPreferred = KeylessPublicCatalog.buildFailoverCandidates("nonexistent-model")
+    assertEquals(KeylessPublicCatalog.DEFAULT_CHAT_MODEL, unknownPreferred.first())
+    assertEquals(KeylessPublicCatalog.chatModels.size, unknownPreferred.size)
+
+    assertEquals(
+      "Gemini داخلی: gemini-4-hydrogen",
+      TextChatViewModel.formatBuiltInStreamModelLabel(BuiltInGeminiCatalog.DEFAULT_TEXT_MODEL),
+    )
+    assertEquals(
+      "ChatGPT Free (OpenAI) (بدون کلید)",
+      TextChatViewModel.formatBuiltInStreamModelLabel("ChatGPT Free (OpenAI) (بدون کلید)"),
+    )
+    assertTrue(PersianTtsManager.splitIntoSpeechChunks("   \n  ").isEmpty())
+    val longParagraph = "این یک جمله آزمایشی فارسی است. ".repeat(14)
+    val longChunks = PersianTtsManager.splitIntoSpeechChunks(longParagraph)
+    assertTrue(longChunks.size > 1)
+    assertTrue(longChunks.all { it.length <= 240 })
   }
 }

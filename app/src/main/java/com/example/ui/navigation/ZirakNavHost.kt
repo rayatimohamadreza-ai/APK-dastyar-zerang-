@@ -67,6 +67,7 @@ import com.example.ui.viewmodel.HistoryViewModel
 import com.example.ui.viewmodel.HomeUiState
 import android.app.Application
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -184,8 +185,18 @@ fun ZirakNavHost(
       }
     }
 
+  fun prepareVoiceTransition(cancelStt: Boolean = true, cancelCenterRecording: Boolean = true) {
+    if (cancelStt && sttManager.state.value.isListening) {
+      sttManager.cancelListening()
+    }
+    if (cancelCenterRecording && centerVoiceState.isRecording) {
+      centerVoiceViewModel.cancelRecording()
+    }
+  }
+
   LaunchedEffect(wakeNavRequestId) {
     if (wakeNavRequestId > 0) {
+      prepareVoiceTransition()
       navController.navigate(LiveTalkRoute) {
         popUpTo<HomeRoute> { inclusive = false }
         launchSingleTop = true
@@ -217,10 +228,14 @@ fun ZirakNavHost(
                 centerVoiceState.isRecording -> centerVoiceViewModel.stopAndSendToGemini()
                 centerVoiceState.isSendingToGemini -> Unit
                 centerVoiceViewModel.hasMicPermission() -> {
+                  prepareVoiceTransition(cancelStt = true, cancelCenterRecording = false)
                   showMicPermissionRationale = false
                   centerVoiceViewModel.startRecording()
                 }
-                else -> centerMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                else -> {
+                  prepareVoiceTransition(cancelStt = true, cancelCenterRecording = false)
+                  centerMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
               }
             },
             onSelectTab = { tab ->
@@ -238,6 +253,7 @@ fun ZirakNavHost(
                   }
                 }
                 BottomNavTab.VOICE_FAB -> {
+                  prepareVoiceTransition()
                   navController.navigate(VoiceVisualizerRoute) {
                     popUpTo<HomeRoute> { inclusive = false }
                     launchSingleTop = true
@@ -284,14 +300,20 @@ fun ZirakNavHost(
               when (section.id) {
                 AssistantSectionId.TEXT_CHAT ->
                   navController.navigate(TextChatRoute()) { launchSingleTop = true }
-                AssistantSectionId.VOICE_CHAT ->
+                AssistantSectionId.VOICE_CHAT -> {
+                  prepareVoiceTransition()
                   navController.navigate(VoiceChatRoute) { launchSingleTop = true }
-                AssistantSectionId.LIVE_TALK ->
+                }
+                AssistantSectionId.LIVE_TALK -> {
+                  prepareVoiceTransition()
                   navController.navigate(LiveTalkRoute) { launchSingleTop = true }
+                }
                 AssistantSectionId.IMAGE_GENERATOR ->
                   navController.navigate(ImageGeneratorRoute) { launchSingleTop = true }
-                AssistantSectionId.PHONE_COMMANDS ->
+                AssistantSectionId.PHONE_COMMANDS -> {
+                  prepareVoiceTransition()
                   navController.navigate(PhoneCommandsRoute) { launchSingleTop = true }
+                }
                 AssistantSectionId.HISTORY ->
                   navController.navigate(HistoryRoute) { launchSingleTop = true }
                 AssistantSectionId.SETTINGS ->
@@ -339,6 +361,8 @@ fun ZirakNavHost(
             onShareMessage = chatViewModel::shareMessage,
             onShareConversation = chatViewModel::shareEntireConversation,
             onSelectBuiltInGemini = chatViewModel::selectBuiltInGemini,
+            onToggleWebSearch = chatViewModel::toggleBuiltInWebSearch,
+            onSelectSpeedMode = chatViewModel::selectResponseSpeedMode,
             onSelectKeylessModel = chatViewModel::selectKeylessModel,
             onSelectProfile = chatViewModel::selectProfile,
             onSelectModel = chatViewModel::selectModel,
@@ -427,9 +451,11 @@ fun ZirakNavHost(
             bottomBarPadding = bottomBarPadding,
             onBackClick = { navController.navigateUp() },
             onOpenClassicVoiceChat = {
+              prepareVoiceTransition()
               navController.navigate(VoiceChatRoute) { launchSingleTop = true }
             },
             onOpenLiveTalk = {
+              prepareVoiceTransition()
               navController.navigate(LiveTalkRoute) { launchSingleTop = true }
             },
             onOpenVoiceModelMenu = { showVoiceModelMenu = true },
@@ -470,16 +496,26 @@ fun ZirakNavHost(
             )
           val liveState by liveViewModel.uiState.collectAsStateWithLifecycle()
 
+          var lastHandledWakeAtMs by remember { mutableLongStateOf(0L) }
+
           LaunchedEffect(wakeNavRequestId) {
             if (wakeNavRequestId > 0) {
-              liveViewModel.startLiveSession(initialFollowUpCommand = wakeFollowUpCommand)
+              val now = System.currentTimeMillis()
+              if (now - lastHandledWakeAtMs > 1800L) {
+                lastHandledWakeAtMs = now
+                liveViewModel.startLiveSession(initialFollowUpCommand = wakeFollowUpCommand)
+              }
               onConsumeWakeRequest()
             }
           }
 
           LaunchedEffect(Unit) {
             WakeWordServiceBus.triggerEvents.collect { event: WakeWordTriggerEvent ->
-              liveViewModel.startLiveSession(initialFollowUpCommand = event.followUpCommand)
+              val now = System.currentTimeMillis()
+              if (now - lastHandledWakeAtMs > 1800L) {
+                lastHandledWakeAtMs = now
+                liveViewModel.startLiveSession(initialFollowUpCommand = event.followUpCommand)
+              }
             }
           }
 
@@ -520,10 +556,8 @@ fun ZirakNavHost(
               factory =
                 PhoneCommandsViewModel.Factory(
                   application = app,
-                  aiRepository = aiRepository,
                   settingsRepository = settingsRepository,
                   sttManager = sttManager,
-                  ttsManager = ttsManager,
                 )
             )
           val phoneState by phoneViewModel.uiState.collectAsStateWithLifecycle()
@@ -537,6 +571,8 @@ fun ZirakNavHost(
             onCommandInputChange = phoneViewModel::updateCommandInput,
             onStartVoiceCommand = phoneViewModel::startVoiceCommand,
             onStopVoiceCommand = phoneViewModel::stopVoiceCommand,
+            onMicPermissionDenied = phoneViewModel::reportMicPermissionDenied,
+            onClearSttError = phoneViewModel::clearSttError,
             onExecuteCommand = phoneViewModel::executeNaturalPersianCommand,
             onUpdateSmsDraft = phoneViewModel::updateSmsDraft,
             onPickedContactUri = phoneViewModel::applyPickedContactUri,
@@ -551,9 +587,6 @@ fun ZirakNavHost(
             onLaunchApp = phoneViewModel::launchApp,
             onAddCustomAlias = phoneViewModel::addCustomAlias,
             onRemoveCustomAlias = phoneViewModel::removeCustomAlias,
-            onSummarizeNotificationsOffline = phoneViewModel::summarizeNotificationsOffline,
-            onSummarizeNotificationsWithAi = phoneViewModel::summarizeNotificationsWithAi,
-            onClearNotifications = phoneViewModel::clearNotificationsList,
             onClearBanner = phoneViewModel::clearBanner,
           )
         }
@@ -879,6 +912,7 @@ fun ZirakNavHost(
             runCatching { context.startActivity(intent) }
           },
           onOpenVoiceVisualizer = {
+            prepareVoiceTransition()
             navController.navigate(VoiceVisualizerRoute) { launchSingleTop = true }
           },
           onOpenConversationInChat = { convId ->

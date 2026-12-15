@@ -165,7 +165,7 @@ fun ConversationSessionSummaryCard(
         Row(verticalAlignment = Alignment.CenterVertically) {
           IconButton(
             onClick = onTogglePin,
-            modifier = Modifier.size(36.dp).testTag("pin_conversation_${session.id}"),
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("pin_conversation_${session.id}"),
           ) {
             Icon(
               imageVector =
@@ -178,7 +178,7 @@ fun ConversationSessionSummaryCard(
           if (onRename != null) {
             IconButton(
               onClick = onRename,
-              modifier = Modifier.size(36.dp).testTag("rename_conversation_${session.id}"),
+              modifier = Modifier.minimumInteractiveComponentSize().testTag("rename_conversation_${session.id}"),
             ) {
               Icon(
                 imageVector = Icons.Rounded.Edit,
@@ -190,7 +190,7 @@ fun ConversationSessionSummaryCard(
           }
           IconButton(
             onClick = onDelete,
-            modifier = Modifier.size(36.dp).testTag("delete_conversation_${session.id}"),
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("delete_conversation_${session.id}"),
           ) {
             Icon(
               imageVector = Icons.Rounded.Delete,

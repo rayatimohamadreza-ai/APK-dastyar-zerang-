@@ -302,7 +302,7 @@ class ZirakTtsService : Service() {
 
     val builder =
       NotificationCompat.Builder(this, CHANNEL_ID)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_stat_zirak_mic)
         .setContentTitle(title)
         .setContentText(previewText.ifBlank { "گوینده: $speakerName" })
         .setStyle(NotificationCompat.BigTextStyle().bigText(detail))

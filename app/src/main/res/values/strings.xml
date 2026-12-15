@@ -6,7 +6,6 @@
 
     <!-- وضعیت و ناوبری -->
     <string name="status_ready_offline">آماده استفاده</string>
-    <string name="status_stage_one_badge">فعال</string>
     <string name="nav_back">بازگشت</string>
     <string name="nav_home">خانه</string>
     <string name="nav_text_chat">چت متنی</string>
@@ -31,7 +30,6 @@
     <string name="section_settings_desc">تم، صدا و تنظیمات</string>
 
     <!-- دکمه مرکزی -->
-    <string name="center_mic_label">شروع مکالمه صوتی</string>
     <string name="center_mic_cd">دکمه مرکزی شروع مکالمه صوتی دستیار زرنگ</string>
 
     <!-- صفحه تنظیمات -->

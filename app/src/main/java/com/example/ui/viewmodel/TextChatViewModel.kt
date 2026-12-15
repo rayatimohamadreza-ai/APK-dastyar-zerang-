@@ -14,8 +14,11 @@ import com.example.files.ImageStorageManager
 import com.example.model.AiEngineMode
 import com.example.model.AiModelInfo
 import com.example.model.ApiProfileUi
+import com.example.model.BuiltInGeminiCatalog
+import com.example.model.ChatGroundingPayload
 import com.example.model.KeylessPublicCatalog
 import com.example.model.PersianPromptLibraryCatalog
+import com.example.model.PersianResponseSpeedMode
 import com.example.model.PersianVoiceProfiles
 import com.example.model.PromptCategory
 import com.example.model.PromptTemplateItem
@@ -59,6 +62,7 @@ data class TextChatUiState(
   val isGenerating: Boolean = false,
   val streamingReplyText: String = "",
   val streamingModelLabel: String = "",
+  val streamingGroundingJson: String? = null,
   val fallbackNotice: String? = null,
   val pendingMemorySuggestion: String? = null,
   val transientStatus: String? = null,
@@ -87,6 +91,7 @@ class TextChatViewModel(
   private val isGeneratingFlow = MutableStateFlow(false)
   private val streamingReplyTextFlow = MutableStateFlow("")
   private val streamingModelLabelFlow = MutableStateFlow("")
+  private val streamingGroundingJsonFlow = MutableStateFlow<String?>(null)
   private val fallbackNoticeFlow = MutableStateFlow<String?>(null)
   private val pendingMemoryFlow = MutableStateFlow<String?>(null)
   private val transientStatusFlow = MutableStateFlow<String?>(null)
@@ -109,11 +114,18 @@ class TextChatViewModel(
       }
 
   private val streamingStateFlow =
-    combine(isGeneratingFlow, streamingReplyTextFlow, streamingModelLabelFlow) {
-      generating,
-      streamText,
-      streamModel ->
-      Triple(generating, streamText, streamModel)
+    combine(
+      isGeneratingFlow,
+      streamingReplyTextFlow,
+      streamingModelLabelFlow,
+      streamingGroundingJsonFlow,
+    ) { generating, streamText, streamModel, streamGrounding ->
+      StreamingUiSnapshot(
+        isGenerating = generating,
+        replyText = streamText,
+        modelLabel = streamModel,
+        groundingJson = streamGrounding,
+      )
     }
 
   private val ttsUiFlow =
@@ -159,8 +171,7 @@ class TextChatViewModel(
         val models = values[5] as List<AiModelInfo>
         val settings = values[6] as ZirakSettingsData
         val attached = values[7] as AttachedFileUi?
-        @Suppress("UNCHECKED_CAST")
-        val streamTriple = values[8] as Triple<Boolean, String, String>
+        val streamSnap = values[8] as StreamingUiSnapshot
         val fallbackNote = values[9] as String?
         val memorySuggestion = values[10] as String?
         val statusMsg = values[11] as String?
@@ -186,9 +197,10 @@ class TextChatViewModel(
           settings = settings,
           customPromptTemplates = customTemplates,
           attachedFile = attached,
-          isGenerating = streamTriple.first,
-          streamingReplyText = streamTriple.second,
-          streamingModelLabel = streamTriple.third,
+          isGenerating = streamSnap.isGenerating,
+          streamingReplyText = streamSnap.replyText,
+          streamingModelLabel = streamSnap.modelLabel,
+          streamingGroundingJson = streamSnap.groundingJson,
           fallbackNotice = fallbackNote,
           pendingMemorySuggestion = memorySuggestion,
           transientStatus = statusMsg,
@@ -204,6 +216,13 @@ class TextChatViewModel(
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = TextChatUiState(conversationId = initialConversationId),
       )
+
+  private data class StreamingUiSnapshot(
+    val isGenerating: Boolean,
+    val replyText: String,
+    val modelLabel: String,
+    val groundingJson: String?,
+  )
 
   private data class TtsUiSnapshot(
     val status: TtsPlaybackStatus,
@@ -320,6 +339,28 @@ class TextChatViewModel(
       settingsRepository.setAiEngineMode(AiEngineMode.BUILT_IN_GEMINI)
       settingsRepository.setBuiltInGeminiModelId(modelId)
       transientStatusFlow.value = "مدل Gemini داخلی ($modelId) فعال شد."
+    }
+  }
+
+  fun toggleBuiltInWebSearch() {
+    val next = !uiState.value.settings.builtInWebSearchEnabled
+    viewModelScope.launch {
+      settingsRepository.setAiEngineMode(AiEngineMode.BUILT_IN_GEMINI)
+      settingsRepository.setBuiltInWebSearchEnabled(next)
+      transientStatusFlow.value =
+        if (next) {
+          "جستجوی آنلاین گوگل در پاسخ‌ها فعال شد."
+        } else {
+          "جستجوی آنلاین گوگل موقتاً خاموش شد."
+        }
+    }
+  }
+
+  fun selectResponseSpeedMode(mode: PersianResponseSpeedMode) {
+    viewModelScope.launch {
+      settingsRepository.setAiEngineMode(AiEngineMode.BUILT_IN_GEMINI)
+      settingsRepository.setResponseSpeedMode(mode)
+      transientStatusFlow.value = "حالت پاسخ‌گویی «${mode.labelFa}» فعال شد."
     }
   }
 
@@ -466,6 +507,7 @@ class TextChatViewModel(
     isGeneratingFlow.value = false
     streamingReplyTextFlow.value = ""
     streamingModelLabelFlow.value = ""
+    streamingGroundingJsonFlow.value = null
     transientStatusFlow.value = "پاسخ‌گویی متوقف شد."
   }
 
@@ -480,6 +522,7 @@ class TextChatViewModel(
       viewModelScope.launch {
         isGeneratingFlow.value = true
         streamingReplyTextFlow.value = ""
+        streamingGroundingJsonFlow.value = null
         fallbackNoticeFlow.value = null
 
         val profile = currentState.activeProfile
@@ -490,7 +533,14 @@ class TextChatViewModel(
             currentState.settings.aiEngineMode
           }
 
-        val builtInModel = currentState.settings.builtInGeminiModelId
+        val speedMode = currentState.settings.responseSpeedMode
+        val webSearchEnabled = currentState.settings.builtInWebSearchEnabled
+        val builtInModel =
+          if (speedMode == PersianResponseSpeedMode.FAST) {
+            BuiltInGeminiCatalog.LITE_TEXT_MODEL
+          } else {
+            currentState.settings.builtInGeminiModelId
+          }
         val keylessModel = currentState.settings.keylessChatModelId
         val modelTag =
           when (engineMode) {
@@ -538,25 +588,44 @@ class TextChatViewModel(
           when (engineMode) {
             AiEngineMode.BUILT_IN_GEMINI -> {
               var latestAccumulated = ""
+              var latestModelUsed = builtInModel
+              var latestGroundingJson: String? = null
+              var usedFallback = false
+
               aiRepository
-                .streamBuiltInGeminiChat(
+                .streamBuiltInGeminiChatWithGrounding(
                   conversationId = convId,
                   modelId = builtInModel,
                   smartMemoryEnabled = currentState.settings.smartMemoryEnabled,
+                  enableWebSearch = webSearchEnabled,
+                  speedMode = speedMode,
                 )
-                .collect { chunkAccumulated ->
-                  latestAccumulated = chunkAccumulated
-                  streamingReplyTextFlow.value = chunkAccumulated
+                .collect { event ->
+                  latestAccumulated = event.accumulatedText
+                  latestModelUsed = event.modelUsed
+                  usedFallback = usedFallback || event.usedFallbackModel
+                  latestGroundingJson = ChatGroundingPayload.encode(event.grounding)
+                  streamingReplyTextFlow.value = latestAccumulated
+                  streamingGroundingJsonFlow.value = latestGroundingJson
+                  streamingModelLabelFlow.value = formatBuiltInStreamModelLabel(latestModelUsed)
                 }
+
+              val finalModelTag = formatBuiltInStreamModelLabel(latestModelUsed)
               streamingReplyTextFlow.value = ""
+              streamingGroundingJsonFlow.value = null
               savedAssistantReply = latestAccumulated
               savedAssistantId =
                 aiRepository.saveAssistantMessage(
                   conversationId = convId,
                   content = latestAccumulated,
-                  modelUsed = modelTag,
+                  modelUsed = finalModelTag,
                   isError = false,
+                  groundingJson = latestGroundingJson,
                 )
+              if (usedFallback) {
+                fallbackNoticeFlow.value =
+                  "پاسخ سریع با مدل پشتیبان ($latestModelUsed) دریافت شد."
+              }
             }
             AiEngineMode.KEYLESS_PUBLIC -> {
               val outcome =
@@ -601,9 +670,11 @@ class TextChatViewModel(
           }
         } catch (ce: CancellationException) {
           streamingReplyTextFlow.value = ""
+          streamingGroundingJsonFlow.value = null
           throw ce
         } catch (e: Exception) {
           streamingReplyTextFlow.value = ""
+          streamingGroundingJsonFlow.value = null
           aiRepository.saveAssistantMessage(
             conversationId = convId,
             content = e.message ?: "خطا در دریافت پاسخ از مدل هوش مصنوعی.",
@@ -613,6 +684,7 @@ class TextChatViewModel(
         } finally {
           streamingReplyTextFlow.value = ""
           streamingModelLabelFlow.value = ""
+          streamingGroundingJsonFlow.value = null
           isGeneratingFlow.value = false
         }
       }
@@ -637,6 +709,18 @@ class TextChatViewModel(
         ) as T
       }
       throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+    }
+  }
+
+  companion object {
+    fun formatBuiltInStreamModelLabel(modelUsed: String): String {
+      val clean = modelUsed.trim()
+      if (clean.isEmpty()) return "Gemini داخلی"
+      return if (BuiltInGeminiCatalog.textModels.any { it.modelId == clean }) {
+        "Gemini داخلی: $clean"
+      } else {
+        clean
+      }
     }
   }
 }

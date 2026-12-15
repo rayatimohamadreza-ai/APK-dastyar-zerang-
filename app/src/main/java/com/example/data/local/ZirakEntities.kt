@@ -96,6 +96,7 @@ data class ChatMessageEntity(
   val attachmentDisplayName: String? = null,
   val modelUsed: String = "",
   val isError: Boolean = false,
+  val groundingJson: String? = null,
   val timestamp: Long = System.currentTimeMillis(),
 )
 

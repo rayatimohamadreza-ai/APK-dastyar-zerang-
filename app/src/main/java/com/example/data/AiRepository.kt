@@ -14,9 +14,11 @@ import com.example.data.local.GeneratedImageEntity
 import com.example.data.local.MemoryFactDao
 import com.example.data.local.MemoryFactEntity
 import com.example.data.remote.AiProviderClient
+import com.example.data.remote.BuiltInGeminiStreamEvent
 import com.example.data.remote.ChatHistoryTurn
 import com.example.data.remote.FirebaseAiLogicClient
 import com.example.data.remote.PromptMessagePayload
+import com.google.firebase.ai.type.QuotaExceededException
 import com.example.files.ImageStorageManager
 import com.example.model.AiEngineMode
 import com.example.model.AiModelInfo
@@ -28,6 +30,7 @@ import com.example.model.ImageAspectRatio
 import com.example.model.ImageStylePreset
 import com.example.model.KeylessPublicCatalog
 import com.example.model.ModelCategory
+import com.example.model.PersianResponseSpeedMode
 import android.util.Base64
 import com.example.security.BackupConversation
 import com.example.security.BackupMemoryFact
@@ -36,9 +39,13 @@ import com.example.security.BackupRestoreSummary
 import com.example.security.KeystoreCryptoManager
 import com.example.security.ZirakBackupPayload
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
@@ -188,7 +195,14 @@ class AiRepository(
     val profile =
       profileDao.getProfileById(profileId)
         ?: return ConnectionTestResult(success = false, messageFa = "پروفایل یافت نشد.")
-    val decryptedKey = cryptoManager.decrypt(profile.encryptedApiKey)
+    val decryptedKey =
+      runCatching { decryptProfileApiKey(profile) }
+        .getOrElse { err ->
+          return ConnectionTestResult(
+            success = false,
+            messageFa = err.message ?: "خطا در رمزگشایی کلید API.",
+          )
+        }
     val provider = AiProviderType.fromId(profile.providerId)
 
     val (result, models) = client.fetchModels(provider, decryptedKey, profile.baseUrl)
@@ -303,6 +317,7 @@ class AiRepository(
     content: String,
     modelUsed: String,
     isError: Boolean = false,
+    groundingJson: String? = null,
   ): Long {
     val now = System.currentTimeMillis()
     val insertedId =
@@ -313,6 +328,7 @@ class AiRepository(
           content = content,
           modelUsed = modelUsed,
           isError = isError,
+          groundingJson = groundingJson,
           timestamp = now,
         )
       )
@@ -432,7 +448,7 @@ class AiRepository(
       }
 
       try {
-        val apiKey = cryptoManager.decrypt(profile.encryptedApiKey)
+        val apiKey = decryptProfileApiKey(profile)
         val completion =
           client.generateCompletion(
             provider = provider,
@@ -466,11 +482,33 @@ class AiRepository(
     conversationId: Long,
     modelId: String,
     smartMemoryEnabled: Boolean,
-  ): Flow<String> {
+  ): Flow<String> =
+    streamBuiltInGeminiChatWithGrounding(
+        conversationId = conversationId,
+        modelId = modelId,
+        smartMemoryEnabled = smartMemoryEnabled,
+        enableWebSearch = false,
+        speedMode = PersianResponseSpeedMode.BALANCED,
+      )
+      .map { it.accumulatedText }
+
+  suspend fun streamBuiltInGeminiChatWithGrounding(
+    conversationId: Long,
+    modelId: String,
+    smartMemoryEnabled: Boolean,
+    enableWebSearch: Boolean,
+    speedMode: PersianResponseSpeedMode,
+  ): Flow<BuiltInGeminiStreamEvent> {
     val memoryFacts = if (smartMemoryEnabled) memoryFactDao.getEnabledFactsOnce() else emptyList()
-    val systemPrompt = buildPersianSystemPrompt(memoryFacts)
+    val systemPrompt =
+      buildPersianSystemPrompt(
+        facts = memoryFacts,
+        webSearchEnabled = enableWebSearch,
+        speedMode = speedMode,
+      )
+    val history = conversationDao.getMessagesOnce(conversationId).filter { !it.isError }.takeLast(14)
     val turns =
-      conversationDao.getMessagesOnce(conversationId).filter { !it.isError }.takeLast(14).map { msg ->
+      history.map { msg ->
         ChatHistoryTurn(
           role = msg.role,
           text = msg.content,
@@ -479,22 +517,62 @@ class AiRepository(
           attachmentDisplayName = msg.attachmentDisplayName,
         )
       }
-    return firebaseAiClient.generateChatStream(
-      modelId = BuiltInGeminiCatalog.normalizeTextModel(modelId),
-      systemPrompt = systemPrompt,
-      history = turns,
-    )
+    val hasLatestPdf =
+      history.lastOrNull { it.role == "USER" }?.let { msg ->
+        msg.imageUri != null &&
+          ImageStorageManager.isPdfAttachment(msg.attachmentMimeType, msg.attachmentDisplayName)
+      } == true
+
+    return firebaseAiClient
+      .generateGroundedChatStream(
+        modelId = BuiltInGeminiCatalog.normalizeTextModel(modelId),
+        systemPrompt = systemPrompt,
+        history = turns,
+        enableWebSearch = enableWebSearch,
+        speedMode = speedMode,
+      )
+      .catch { error ->
+        if (error is CancellationException) throw error
+        if (!hasLatestPdf && isBuiltInQuotaOrBillingError(error)) {
+          val keylessOutcome =
+            sendKeylessCompletion(
+              conversationId = conversationId,
+              modelId = KeylessPublicCatalog.DEFAULT_CHAT_MODEL,
+              smartMemoryEnabled = smartMemoryEnabled,
+            )
+          emit(
+            BuiltInGeminiStreamEvent(
+              accumulatedText = keylessOutcome.replyText,
+              modelUsed = keylessOutcome.modelUsed,
+              grounding = null,
+              usedFallbackModel = true,
+            )
+          )
+        } else {
+          throw error
+        }
+      }
   }
 
   suspend fun sendBuiltInGeminiCompletion(
     conversationId: Long,
     modelId: String,
     smartMemoryEnabled: Boolean,
+    enableWebSearch: Boolean = false,
+    speedMode: PersianResponseSpeedMode = PersianResponseSpeedMode.BALANCED,
+    spokenReplyMode: Boolean = false,
   ): ChatCompletionOutcome {
     val memoryFacts = if (smartMemoryEnabled) memoryFactDao.getEnabledFactsOnce() else emptyList()
-    val systemPrompt = buildPersianSystemPrompt(memoryFacts)
+    val systemPrompt =
+      buildPersianSystemPrompt(
+        facts = memoryFacts,
+        webSearchEnabled = enableWebSearch,
+        speedMode = speedMode,
+        spokenReplyMode = spokenReplyMode,
+      )
+    val history = conversationDao.getMessagesOnce(conversationId).filter { !it.isError }.takeLast(14)
     val turns =
-      conversationDao.getMessagesOnce(conversationId).filter { !it.isError }.takeLast(14).map { msg ->
+      history.map { msg ->
         ChatHistoryTurn(
           role = msg.role,
           text = msg.content,
@@ -503,26 +581,58 @@ class AiRepository(
           attachmentDisplayName = msg.attachmentDisplayName,
         )
       }
+    val hasLatestPdf =
+      history.lastOrNull { it.role == "USER" }?.let { msg ->
+        msg.imageUri != null &&
+          ImageStorageManager.isPdfAttachment(msg.attachmentMimeType, msg.attachmentDisplayName)
+      } == true
     val safeModel = BuiltInGeminiCatalog.normalizeTextModel(modelId)
-    val completion =
-      firebaseAiClient.generateText(
-        modelId = safeModel,
-        systemPrompt = systemPrompt,
-        history = turns,
+
+    return try {
+      val completion =
+        firebaseAiClient.generateText(
+          modelId = safeModel,
+          systemPrompt = systemPrompt,
+          history = turns,
+          enableWebSearch = enableWebSearch,
+          speedMode = speedMode,
+        )
+      ChatCompletionOutcome(
+        replyText = completion.content,
+        modelUsed = "Gemini داخلی: ${completion.modelUsed}",
       )
-    return ChatCompletionOutcome(
-      replyText = completion.content,
-      modelUsed = "Gemini داخلی: ${completion.modelUsed}",
-    )
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (e: Exception) {
+      if (!hasLatestPdf && isBuiltInQuotaOrBillingError(e)) {
+        val keyless =
+          sendKeylessCompletion(
+            conversationId = conversationId,
+            modelId = KeylessPublicCatalog.DEFAULT_CHAT_MODEL,
+            smartMemoryEnabled = smartMemoryEnabled,
+            spokenReplyMode = spokenReplyMode,
+          )
+        keyless.copy(
+          fallbackNotice = "سهمیه موقت Gemini داخلی پر شد؛ پاسخ از سرور رایگان پشتیبان دریافت شد."
+        )
+      } else {
+        throw e
+      }
+    }
   }
 
   suspend fun sendKeylessCompletion(
     conversationId: Long,
     modelId: String,
     smartMemoryEnabled: Boolean,
+    spokenReplyMode: Boolean = false,
   ): ChatCompletionOutcome {
     val memoryFacts = if (smartMemoryEnabled) memoryFactDao.getEnabledFactsOnce() else emptyList()
-    val systemPrompt = buildPersianSystemPrompt(memoryFacts)
+    val systemPrompt =
+      buildPersianSystemPrompt(
+        facts = memoryFacts,
+        spokenReplyMode = spokenReplyMode,
+      )
     val history = conversationDao.getMessagesOnce(conversationId).filter { !it.isError }.takeLast(14)
     val lastUserMsg = history.lastOrNull { it.role == "USER" }
     if (
@@ -578,7 +688,7 @@ class AiRepository(
         systemPrompt = systemPrompt,
         messages = payloads,
       )
-    val displayName = KeylessPublicCatalog.findChatModel(safeModel).displayName
+    val displayName = KeylessPublicCatalog.findChatModel(completion.modelUsed).displayName
     return ChatCompletionOutcome(
       replyText = completion.content,
       modelUsed = "$displayName (بدون کلید)",
@@ -596,16 +706,37 @@ class AiRepository(
     return when (settings.aiEngineMode) {
       AiEngineMode.BUILT_IN_GEMINI -> {
         val safeModel = BuiltInGeminiCatalog.normalizeTextModel(settings.builtInGeminiModelId)
-        val completion =
-          firebaseAiClient.generateText(
-            modelId = safeModel,
-            systemPrompt = systemPrompt,
-            history = listOf(ChatHistoryTurn(role = "USER", text = prompt)),
+        try {
+          val completion =
+            firebaseAiClient.generateText(
+              modelId = safeModel,
+              systemPrompt = systemPrompt,
+              history = listOf(ChatHistoryTurn(role = "USER", text = prompt)),
+            )
+          ChatCompletionOutcome(
+            replyText = completion.content,
+            modelUsed = "Gemini داخلی: ${completion.modelUsed}",
           )
-        ChatCompletionOutcome(
-          replyText = completion.content,
-          modelUsed = "Gemini داخلی: ${completion.modelUsed}",
-        )
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (e: Exception) {
+          if (isBuiltInQuotaOrBillingError(e)) {
+            val safeKeyless = KeylessPublicCatalog.normalizeChatModel(settings.keylessChatModelId)
+            val completion =
+              client.generateKeylessCompletion(
+                modelId = safeKeyless,
+                systemPrompt = systemPrompt,
+                messages = listOf(PromptMessagePayload(role = "USER", content = prompt)),
+              )
+            ChatCompletionOutcome(
+              replyText = completion.content,
+              modelUsed = "رایگان عمومی: ${completion.modelUsed}",
+              fallbackNotice = "سهمیه موقت Gemini داخلی پر شد؛ خلاصه از سرور رایگان پشتیبان دریافت شد.",
+            )
+          } else {
+            throw e
+          }
+        }
       }
       AiEngineMode.KEYLESS_PUBLIC -> {
         val safeModel = KeylessPublicCatalog.normalizeChatModel(settings.keylessChatModelId)
@@ -638,7 +769,7 @@ class AiRepository(
         if (modelId.isBlank()) {
           throw IllegalStateException("برای پروفایل ${primary.name} مدلی انتخاب نشده است.")
         }
-        val apiKey = cryptoManager.decrypt(primary.encryptedApiKey)
+        val apiKey = decryptProfileApiKey(primary)
         val completion =
           client.generateCompletion(
             provider = provider,
@@ -664,6 +795,7 @@ class AiRepository(
     builtInModelId: String = BuiltInGeminiCatalog.DEFAULT_TEXT_MODEL,
     activeProfileId: Long? = null,
     existingConversationId: Long? = null,
+    spokenReplyMode: Boolean = false,
   ): VoiceMessageOutcome {
     val file = File(audioFilePath)
     try {
@@ -681,7 +813,7 @@ class AiRepository(
         "به پیام صوتی کاربر با دقت گوش بده، درخواست او را دقیق متوجه شو و پاسخ کامل و مفید به فارسی بده."
 
       val memoryFacts = if (smartMemoryEnabled) memoryFactDao.getEnabledFactsOnce() else emptyList()
-      val systemPrompt = buildPersianSystemPrompt(memoryFacts)
+      val systemPrompt = buildPersianSystemPrompt(memoryFacts, spokenReplyMode = spokenReplyMode)
       val history =
         existingConversationId?.let { id ->
           conversationDao.getMessagesOnce(id).filter { !it.isError }.takeLast(10)
@@ -772,7 +904,7 @@ class AiRepository(
             audioMimeType = "audio/wav",
           )
 
-      val apiKey = cryptoManager.decrypt(geminiProfile.encryptedApiKey)
+      val apiKey = decryptProfileApiKey(geminiProfile)
       val completion =
         client.generateCompletion(
           provider = AiProviderType.GEMINI,
@@ -904,7 +1036,7 @@ class AiRepository(
       if (chatModel.isBlank()) continue
 
       try {
-        val apiKey = cryptoManager.decrypt(profile.encryptedApiKey)
+        val apiKey = decryptProfileApiKey(profile)
         val systemPrompt =
           "You are an expert AI image prompt engineer. Translate and expand the user's Persian or English idea into ONE vivid, detailed English image-generation prompt matching the requested visual style. Return ONLY the final English prompt text with no quotes, markdown, or extra commentary."
         val userPayload =
@@ -1058,7 +1190,7 @@ class AiRepository(
       profileDao.getProfileById(profileId)
         ?: throw IllegalStateException("پروفایل انتخاب‌شده یافت نشد.")
     val provider = AiProviderType.fromId(profile.providerId)
-    val apiKey = cryptoManager.decrypt(profile.encryptedApiKey)
+    val apiKey = decryptProfileApiKey(profile)
 
     val result =
       client.generateImage(
@@ -1190,6 +1322,24 @@ class AiRepository(
     )
   }
 
+  private fun decryptProfileApiKey(profile: ApiProfileEntity): String {
+    return try {
+      val decrypted = cryptoManager.decrypt(profile.encryptedApiKey)
+      if (decrypted.isBlank()) {
+        throw IllegalStateException(
+          "کلید API برای پروفایل «${profile.name}» خالی یا نامعتبر است. لطفاً در تنظیمات API دوباره ذخیره کنید."
+        )
+      }
+      decrypted
+    } catch (e: IllegalStateException) {
+      throw e
+    } catch (_: Exception) {
+      throw IllegalStateException(
+        "کلید API ذخیره‌شده برای پروفایل «${profile.name}» قابل رمزگشایی نیست (احتمالاً پس از بازیابی نسخه پشتیبان یا تغییر قفل گوشی). لطفاً کلید را در تنظیمات API دوباره وارد و ذخیره کنید."
+      )
+    }
+  }
+
   companion object {
     fun detectPromptCategory(prompt: String): ModelCategory {
       val lower = prompt.lowercase()
@@ -1233,9 +1383,81 @@ class AiRepository(
       return if (markers.any { it in trimmed }) trimmed else null
     }
 
-    private fun buildPersianSystemPrompt(facts: List<MemoryFactEntity>): String {
+    fun isBuiltInQuotaOrBillingError(throwable: Throwable?): Boolean {
+      var cursor: Throwable? = throwable
+      var depth = 0
+      while (cursor != null && depth < 6) {
+        if (cursor is QuotaExceededException) return true
+        val msg = cursor.message.orEmpty().lowercase()
+        if (
+          "app check" in msg ||
+            "appcheck" in msg ||
+            "403" in msg ||
+            "اتصال اینترنت برقرار نیست" in msg ||
+            "unable to resolve host" in msg
+        ) {
+          return false
+        }
+        if (
+          "429" in msg ||
+            "quota" in msg ||
+            "resource_exhausted" in msg ||
+            "resource exhausted" in msg ||
+            "billing" in msg ||
+            "blaze" in msg ||
+            "سهمیه" in msg ||
+            "پلن blaze" in msg
+        ) {
+          return true
+        }
+        cursor = cursor.cause
+        depth++
+      }
+      return false
+    }
+
+    fun buildPersianSystemPrompt(
+      facts: List<MemoryFactEntity>,
+      webSearchEnabled: Boolean = false,
+      speedMode: PersianResponseSpeedMode = PersianResponseSpeedMode.BALANCED,
+      spokenReplyMode: Boolean = false,
+    ): String {
+      val todayIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+      val speedRule =
+        when (speedMode) {
+          PersianResponseSpeedMode.FAST ->
+            "حالت پاسخ فوق‌سریع فعال است: پاسخ را بسیار موجز، مستقیم، دقیق و بدون حاشیه‌گویی بنویس تا کاربر فوراً به جواب برسد."
+          PersianResponseSpeedMode.BALANCED ->
+            "پاسخ را روشن، منظم، دقیق و مستقیم از اصل مطلب شروع کن و با تیتر کوتاه یا فهرست خوانا ارائه بده."
+          PersianResponseSpeedMode.DEEP ->
+            "حالت تحلیل کامل فعال است: موضوع را عمیق، دقیق، چندجانبه و با جزئیات و مثال کاربردی بررسی کن."
+        }
+      val searchRule =
+        if (webSearchEnabled) {
+          "امکان جستجوی آنلاین گوگل برای تو فعال است (تاریخ امروز: $todayIso). برای پرسش‌های مرتبط با اخبار، رویدادهای جدید، قیمت‌ها، آمار، وضعیت آب‌وهوا، فناوری‌های روز و حقایق نیازمند بررسی حتماً در وب جستجو کن و تنها بر پایه اطلاعات معتبر و به‌روز پاسخ بده؛ اگر نکته‌ای قطعی نبود، شفاف اعلام کن."
+        } else {
+          "تاریخ امروز: $todayIso."
+        }
+      val spokenRule =
+        if (spokenReplyMode) {
+          "این پاسخ با صدای دستیار برای کاربر خوانده می‌شود؛ بنابراین روان، محاوره‌ای محترمانه، بدون علامت‌های مارک‌داون (*، #، ```) و بدون نشانی‌های طولانی وب بنویس."
+        } else {
+          ""
+        }
       val base =
-        "تو «دستیار زرنگ» هستی؛ یک دستیار هوشمند فارسی‌زبان، دقیق، مودب و کاربردی. همیشه به زبان فارسی روان پاسخ بده مگر کاربر زبان دیگری بخواهد."
+        buildString {
+          appendLine(
+            "تو «دستیار زرنگ» هستی؛ یک دستیار هوشمند فارسی‌زبان، دقیق، خوش‌سخن و کاربردی."
+          )
+          appendLine(
+            "- همیشه به زبان فارسی معیار، روان، طبیعی و بدون ترجمه ماشینی پاسخ بده (مگر کاربر زبان دیگری بخواهد)."
+          )
+          appendLine("- $speedRule")
+          if (spokenRule.isNotEmpty()) {
+            appendLine("- $spokenRule")
+          }
+          append("- $searchRule")
+        }
       if (facts.isEmpty()) return base
       val memoryBlock = facts.joinToString("\n") { "- ${it.content}" }
       return "$base\n\nترجیحات و اطلاعات تاییدشده کاربر (حافظه هوشمند):\n$memoryBlock"

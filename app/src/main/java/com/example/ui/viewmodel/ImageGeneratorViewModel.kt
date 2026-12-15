@@ -309,11 +309,25 @@ class ImageGeneratorViewModel(
         val (enhanced, usedModel) =
           when (state.engineMode) {
             AiEngineMode.BUILT_IN_GEMINI ->
-              aiRepository.enhanceImagePromptWithBuiltInGemini(
-                userPrompt = state.promptInput,
-                style = state.selectedStyle,
-                modelId = state.builtInTextModelId,
-              )
+              try {
+                aiRepository.enhanceImagePromptWithBuiltInGemini(
+                  userPrompt = state.promptInput,
+                  style = state.selectedStyle,
+                  modelId = state.builtInTextModelId,
+                )
+              } catch (ce: CancellationException) {
+                throw ce
+              } catch (e: Exception) {
+                if (AiRepository.isBuiltInQuotaOrBillingError(e)) {
+                  aiRepository.enhanceImagePromptWithKeyless(
+                    userPrompt = state.promptInput,
+                    style = state.selectedStyle,
+                    modelId = state.keylessChatModelId,
+                  )
+                } else {
+                  throw e
+                }
+              }
             AiEngineMode.KEYLESS_PUBLIC ->
               aiRepository.enhanceImagePromptWithKeyless(
                 userPrompt = state.promptInput,
@@ -393,16 +407,34 @@ class ImageGeneratorViewModel(
           it.copy(isGenerating = true, errorMessage = null, statusMessage = null)
         }
         try {
+          var autoSwitchedToFree = false
           val created =
             when (state.engineMode) {
               AiEngineMode.BUILT_IN_GEMINI ->
-                aiRepository.generateAndArchiveBuiltInGeminiImage(
-                  modelId = modelId,
-                  originalPrompt = state.promptInput.ifBlank { finalPrompt },
-                  finalPrompt = finalPrompt,
-                  style = state.selectedStyle,
-                  aspectRatio = state.selectedAspectRatio,
-                )
+                try {
+                  aiRepository.generateAndArchiveBuiltInGeminiImage(
+                    modelId = modelId,
+                    originalPrompt = state.promptInput.ifBlank { finalPrompt },
+                    finalPrompt = finalPrompt,
+                    style = state.selectedStyle,
+                    aspectRatio = state.selectedAspectRatio,
+                  )
+                } catch (ce: CancellationException) {
+                  throw ce
+                } catch (e: Exception) {
+                  if (AiRepository.isBuiltInQuotaOrBillingError(e)) {
+                    autoSwitchedToFree = true
+                    aiRepository.generateAndArchiveKeylessImage(
+                      modelId = KeylessPublicCatalog.DEFAULT_IMAGE_MODEL,
+                      originalPrompt = state.promptInput.ifBlank { finalPrompt },
+                      finalPrompt = finalPrompt,
+                      style = state.selectedStyle,
+                      aspectRatio = state.selectedAspectRatio,
+                    )
+                  } else {
+                    throw e
+                  }
+                }
               AiEngineMode.KEYLESS_PUBLIC ->
                 aiRepository.generateAndArchiveKeylessImage(
                   modelId = modelId,
@@ -426,7 +458,12 @@ class ImageGeneratorViewModel(
             it.copy(
               isGenerating = false,
               activeImageId = created.id,
-              statusMessage = "تصویر با موفقیت ساخته شد و در آرشیو تاریخچه ذخیره گردید.",
+              statusMessage =
+                if (autoSwitchedToFree) {
+                  "تصویر به‌صورت خودکار با مدل رایگان بدون کلید (FLUX) ساخته و در آرشیو ذخیره شد."
+                } else {
+                  "تصویر با موفقیت ساخته شد و در آرشیو تاریخچه ذخیره گردید."
+                },
             )
           }
         } catch (_: CancellationException) {

@@ -6,25 +6,17 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.audio.PersianSttManager
-import com.example.audio.PersianTtsManager
 import com.example.audio.SttUiState
 import com.example.commands.PhoneCommandExecutor
-import com.example.data.AiRepository
 import com.example.data.SettingsRepository
 import com.example.data.ZirakSettingsData
-import com.example.model.AiEngineMode
-import com.example.model.ApiProfileUi
-import com.example.model.CapturedNotificationItem
 import com.example.model.CustomAppAlias
 import com.example.model.InstalledAppEntry
 import com.example.model.MediaAction
 import com.example.model.ParsedPhoneCommand
-import com.example.model.PersianVoiceProfiles
 import com.example.model.PhoneCommandParser
 import com.example.model.PhoneCommandTab
 import com.example.model.SmsDraft
-import com.example.service.ZirakNotificationListenerService
-import com.example.service.ZirakNotificationStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -47,12 +39,6 @@ data class PhoneCommandsUiState(
   val installedApps: List<InstalledAppEntry> = emptyList(),
   val appSearchQuery: String = "",
   val customAliases: List<CustomAppAlias> = emptyList(),
-  val isNotificationAccessGranted: Boolean = false,
-  val notifications: List<CapturedNotificationItem> = emptyList(),
-  val notificationSummaryText: String? = null,
-  val isSummarizingNotificationsWithAi: Boolean = false,
-  val hasAnyApiProfile: Boolean = false,
-  val activeApiProfile: ApiProfileUi? = null,
   val sttState: SttUiState = SttUiState(),
   val statusBannerFa: String? = null,
   val isErrorBanner: Boolean = false,
@@ -60,10 +46,8 @@ data class PhoneCommandsUiState(
 
 class PhoneCommandsViewModel(
   private val application: Application,
-  private val aiRepository: AiRepository,
   private val settingsRepository: SettingsRepository,
   private val sttManager: PersianSttManager,
-  private val ttsManager: PersianTtsManager,
 ) : ViewModel() {
 
   private val executor = PhoneCommandExecutor(application.applicationContext)
@@ -77,10 +61,6 @@ class PhoneCommandsViewModel(
   private val isMusicPlayingFlow = MutableStateFlow(executor.isMusicCurrentlyPlaying())
   private val installedAppsFlow = MutableStateFlow<List<InstalledAppEntry>>(emptyList())
   private val appSearchQueryFlow = MutableStateFlow("")
-  private val notificationAccessFlow =
-    MutableStateFlow(ZirakNotificationListenerService.isAccessGranted(application.applicationContext))
-  private val notificationSummaryFlow = MutableStateFlow<String?>(null)
-  private val isSummarizingAiFlow = MutableStateFlow(false)
   private val bannerFlow = MutableStateFlow<Pair<String?, Boolean>>(null to false)
   private var latestSettings = ZirakSettingsData()
 
@@ -95,11 +75,6 @@ class PhoneCommandsViewModel(
         installedAppsFlow,
         appSearchQueryFlow,
         settingsRepository.settingsFlow,
-        notificationAccessFlow,
-        ZirakNotificationStore.notifications,
-        notificationSummaryFlow,
-        isSummarizingAiFlow,
-        aiRepository.profilesFlow,
         sttManager.state,
         bannerFlow,
       ) { values ->
@@ -115,19 +90,11 @@ class PhoneCommandsViewModel(
         val search = values[7] as String
         val settings = values[8] as ZirakSettingsData
         latestSettings = settings
-        val notifGranted = values[9] as Boolean
+        val stt = values[9] as SttUiState
         @Suppress("UNCHECKED_CAST")
-        val notifications = values[10] as List<CapturedNotificationItem>
-        val notifSummary = values[11] as String?
-        val summarizing = values[12] as Boolean
-        @Suppress("UNCHECKED_CAST")
-        val profiles = values[13] as List<ApiProfileUi>
-        val stt = values[14] as SttUiState
-        @Suppress("UNCHECKED_CAST")
-        val banner = values[15] as Pair<String?, Boolean>
+        val banner = values[10] as Pair<String?, Boolean>
 
         val aliases = decodeAliases(settings.customAppAliasesJson)
-        val activeProfile = profiles.firstOrNull { it.isDefault } ?: profiles.firstOrNull()
 
         PhoneCommandsUiState(
           activeTab = tab,
@@ -141,13 +108,6 @@ class PhoneCommandsViewModel(
           installedApps = apps,
           appSearchQuery = search,
           customAliases = aliases,
-          isNotificationAccessGranted = notifGranted,
-          notifications = notifications,
-          notificationSummaryText = notifSummary,
-          isSummarizingNotificationsWithAi = summarizing,
-          hasAnyApiProfile =
-            settings.aiEngineMode != AiEngineMode.CUSTOM_PROFILE || profiles.isNotEmpty(),
-          activeApiProfile = activeProfile,
           sttState = stt,
           statusBannerFa = banner.first,
           isErrorBanner = banner.second,
@@ -164,8 +124,6 @@ class PhoneCommandsViewModel(
   }
 
   fun refreshAppsAndDeviceStatus() {
-    notificationAccessFlow.value =
-      ZirakNotificationListenerService.isAccessGranted(application.applicationContext)
     isMusicPlayingFlow.value = executor.isMusicCurrentlyPlaying()
     viewModelScope.launch {
       val apps = withContext(Dispatchers.IO) { executor.loadLaunchableApps() }
@@ -175,10 +133,7 @@ class PhoneCommandsViewModel(
 
   fun selectTab(tab: PhoneCommandTab) {
     activeTabFlow.value = tab
-    if (tab == PhoneCommandTab.NOTIFICATIONS) {
-      notificationAccessFlow.value =
-        ZirakNotificationListenerService.isAccessGranted(application.applicationContext)
-    } else if (tab == PhoneCommandTab.ALARM_MEDIA) {
+    if (tab == PhoneCommandTab.ALARM_MEDIA) {
       isMusicPlayingFlow.value = executor.isMusicCurrentlyPlaying()
     }
   }
@@ -189,7 +144,9 @@ class PhoneCommandsViewModel(
 
   fun startVoiceCommand() {
     sttManager.clearError()
-    sttManager.startListening { recognized ->
+    sttManager.startListening(
+      completeSilenceLengthMs = latestSettings.liveSilenceTimeoutMs.toLong()
+    ) { recognized ->
       commandInputFlow.value = recognized
       executeNaturalPersianCommand(recognized)
     }
@@ -197,6 +154,17 @@ class PhoneCommandsViewModel(
 
   fun stopVoiceCommand() {
     sttManager.stopListening()
+  }
+
+  fun reportMicPermissionDenied() {
+    setStatus(
+      "برای اجرای فرمان صوتی، دسترسی میکروفون لازم است. لطفاً از تنظیمات برنامه مجوز میکروفون را فعال کنید.",
+      isError = true,
+    )
+  }
+
+  fun clearSttError() {
+    sttManager.clearError()
   }
 
   fun executeNaturalPersianCommand(rawText: String = commandInputFlow.value) {
@@ -234,10 +202,6 @@ class PhoneCommandsViewModel(
         val aliases = decodeAliases(latestSettings.customAppAliasesJson)
         val result = executor.launchAppByQuery(parsed.appQuery, installedAppsFlow.value, aliases)
         reportResult(result)
-      }
-      ParsedPhoneCommand.ReadNotifications -> {
-        activeTabFlow.value = PhoneCommandTab.NOTIFICATIONS
-        summarizeNotificationsOffline(speakAloud = true)
       }
       is ParsedPhoneCommand.Unknown -> {
         setStatus(
@@ -346,80 +310,6 @@ class PhoneCommandsViewModel(
     }
   }
 
-  // --- Notifications ---
-  fun summarizeNotificationsOffline(speakAloud: Boolean) {
-    if (!notificationAccessFlow.value) {
-      setStatus(
-        "برای خواندن اعلان‌ها ابتدا باید دسترسی رسمی Notification Access را به دستیار زرنگ بدهید.",
-        isError = true,
-      )
-      return
-    }
-    val summary = ZirakNotificationStore.buildOfflineSummary(ZirakNotificationStore.notifications.value)
-    notificationSummaryFlow.value = summary
-    if (speakAloud) {
-      val voiceProfile = PersianVoiceProfiles.findById(latestSettings.selectedVoiceProfileId)
-      ttsManager.speak(
-        text = summary,
-        profile = voiceProfile,
-        speed = latestSettings.ttsSpeed,
-        volume = latestSettings.ttsVolume,
-      )
-    }
-  }
-
-  fun summarizeNotificationsWithAi() {
-    val items = ZirakNotificationStore.notifications.value
-    if (items.isEmpty()) {
-      setStatus("اعلانی برای خلاصه‌سازی وجود ندارد.", isError = true)
-      return
-    }
-    val profile = uiState.value.activeApiProfile
-    viewModelScope.launch {
-      isSummarizingAiFlow.value = true
-      try {
-        val prompt =
-          buildString {
-            appendLine("اعلان‌های اخیر گوشی کاربر را به فارسی بسیار کوتاه، دقیق و اولویت‌بندی‌شده خلاصه کن:")
-            items.take(15).forEach { n ->
-              appendLine("- برنامه ${n.appName}: ${n.title} | ${n.text}")
-            }
-          }
-        val effectiveSettings =
-          if (latestSettings.aiEngineMode == AiEngineMode.CUSTOM_PROFILE && profile == null) {
-            latestSettings.copy(aiEngineMode = AiEngineMode.BUILT_IN_GEMINI)
-          } else {
-            latestSettings
-          }
-        val outcome =
-          aiRepository.summarizePromptOnce(
-            settings = effectiveSettings,
-            activeProfileId = profile?.id,
-            prompt = prompt,
-          )
-        notificationSummaryFlow.value = outcome.replyText
-        if (latestSettings.autoSpeakVoiceReplies) {
-          val voiceProfile = PersianVoiceProfiles.findById(latestSettings.selectedVoiceProfileId)
-          ttsManager.speak(
-            text = outcome.replyText,
-            profile = voiceProfile,
-            speed = latestSettings.ttsSpeed,
-            volume = latestSettings.ttsVolume,
-          )
-        }
-      } catch (e: Exception) {
-        setStatus(e.message ?: "خطا در خلاصه‌سازی هوشمند اعلان‌ها.", isError = true)
-      } finally {
-        isSummarizingAiFlow.value = false
-      }
-    }
-  }
-
-  fun clearNotificationsList() {
-    ZirakNotificationStore.clear()
-    notificationSummaryFlow.value = null
-  }
-
   fun clearBanner() {
     bannerFlow.value = null to false
   }
@@ -439,22 +329,23 @@ class PhoneCommandsViewModel(
       .getOrDefault(emptyList())
   }
 
+  override fun onCleared() {
+    sttManager.cancelListening()
+    super.onCleared()
+  }
+
   class Factory(
     private val application: Application,
-    private val aiRepository: AiRepository,
     private val settingsRepository: SettingsRepository,
     private val sttManager: PersianSttManager,
-    private val ttsManager: PersianTtsManager,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
       if (modelClass.isAssignableFrom(PhoneCommandsViewModel::class.java)) {
         return PhoneCommandsViewModel(
           application = application,
-          aiRepository = aiRepository,
           settingsRepository = settingsRepository,
           sttManager = sttManager,
-          ttsManager = ttsManager,
         ) as T
       }
       throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")

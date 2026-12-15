@@ -1,5 +1,9 @@
 package com.example.model
 
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
 data class BuiltInGeminiModelSpec(
   val modelId: String,
   val displayName: String,
@@ -8,8 +12,76 @@ data class BuiltInGeminiModelSpec(
   val supportsAudioAndVision: Boolean = true,
 )
 
+enum class PersianResponseSpeedMode(
+  val id: String,
+  val labelFa: String,
+  val shortHintFa: String,
+) {
+  FAST(
+    id = "fast",
+    labelFa = "فوق‌سریع",
+    shortHintFa = "پاسخ فوری، کوتاه و مستقیم با کمترین تأخیر",
+  ),
+  BALANCED(
+    id = "balanced",
+    labelFa = "دقیق و سریع",
+    shortHintFa = "تعادل ایده‌آل میان سرعت بالا و دقت فارسی",
+  ),
+  DEEP(
+    id = "deep",
+    labelFa = "تحلیل کامل",
+    shortHintFa = "بررسی عمیق‌تر و جامع‌تر موضوعات پیچیده",
+  );
+
+  companion object {
+    fun fromId(id: String?): PersianResponseSpeedMode =
+      entries.firstOrNull { it.id == id?.trim() } ?: BALANCED
+  }
+}
+
+@Serializable
+data class WebGroundingSource(
+  val title: String,
+  val uri: String,
+  val domain: String = "",
+)
+
+@Serializable
+data class ChatGroundingPayload(
+  val searchQueries: List<String> = emptyList(),
+  val sources: List<WebGroundingSource> = emptyList(),
+  val searchEntryPointHtml: String? = null,
+  val usedWebSearch: Boolean = false,
+) {
+  companion object {
+    private val json = Json {
+      ignoreUnknownKeys = true
+      encodeDefaults = false
+    }
+
+    fun encode(payload: ChatGroundingPayload?): String? {
+      if (payload == null) return null
+      if (
+        !payload.usedWebSearch &&
+          payload.sources.isEmpty() &&
+          payload.searchQueries.isEmpty() &&
+          payload.searchEntryPointHtml.isNullOrBlank()
+      ) {
+        return null
+      }
+      return json.encodeToString(payload)
+    }
+
+    fun decode(raw: String?): ChatGroundingPayload? {
+      if (raw.isNullOrBlank()) return null
+      return runCatching { json.decodeFromString<ChatGroundingPayload>(raw) }.getOrNull()
+    }
+  }
+}
+
 object BuiltInGeminiCatalog {
-  const val DEFAULT_TEXT_MODEL = "gemini-3.8-flash"
+  const val DEFAULT_TEXT_MODEL = "gemini-4-hydrogen"
+  const val FLASH_TEXT_MODEL = "gemini-3.8-flash"
   const val LITE_TEXT_MODEL = "gemini-3.5-flash-lite"
   const val REASONING_TEXT_MODEL = "gemini-4-argon"
 
@@ -22,20 +94,30 @@ object BuiltInGeminiCatalog {
     listOf(
       BuiltInGeminiModelSpec(
         modelId = DEFAULT_TEXT_MODEL,
-        displayName = "Gemini 3.8 Flash",
-        subtitleFa = "پیش‌فرض • سریع، دقیق، پشتیبانی کامل از متن، تصویر و صدای ضبط‌شده (بدون نیاز به کلید)",
+        displayName = "Gemini 4 Hydrogen (پیش‌فرض)",
+        subtitleFa =
+          "جدیدترین مدل پرچم‌دار • سریع و دقیق با جستجوی آنلاین گوگل، فارسی روان، تصویر، PDF و صوت",
         requiresBlazeBilling = false,
       ),
       BuiltInGeminiModelSpec(
         modelId = LITE_TEXT_MODEL,
-        displayName = "Gemini 3.5 Flash-Lite",
-        subtitleFa = "بسیار سریع و سبک • مناسب پاسخ‌های روزمره و مصرف کم اینترنت",
+        displayName = "Gemini 3.5 Flash-Lite (فوق‌سریع)",
+        subtitleFa =
+          "کمترین زمان انتظار • مناسب جستجوی فوری وب، پاسخ‌های سریع روزمره و مصرف کم اینترنت",
+        requiresBlazeBilling = false,
+      ),
+      BuiltInGeminiModelSpec(
+        modelId = FLASH_TEXT_MODEL,
+        displayName = "Gemini 3.8 Flash",
+        subtitleFa =
+          "سریع و همه‌کاره • پشتیبانی کامل از جستجوی گوگل، متن، تصویر و فایل‌های طولانی",
         requiresBlazeBilling = false,
       ),
       BuiltInGeminiModelSpec(
         modelId = REASONING_TEXT_MODEL,
-        displayName = "Gemini 4 Argon",
-        subtitleFa = "قدرتمندترین مدل برای استدلال عمیق، ریاضی و کدنویسی (نیازمند پلن Blaze در Firebase)",
+        displayName = "Gemini 4 Argon (تحلیل عمیق)",
+        subtitleFa =
+          "قدرتمندترین مدل برای استدلال عمیق، کدنویسی پیشرفته و پژوهش آنلاین (نیازمند پلن Blaze در Firebase)",
         requiresBlazeBilling = true,
       ),
     )
@@ -46,7 +128,8 @@ object BuiltInGeminiCatalog {
         modelId = DEFAULT_IMAGE_MODEL,
         displayName = "Nano Banana 2.1 (پیش‌فرض)",
         isFreeTier = false,
-        costNoticeFa = "ساخت تصویر با Firebase AI Logic (نیازمند فعال بودن پلن Blaze در پروژه Firebase)",
+        costNoticeFa =
+          "ساخت تصویر با Firebase AI Logic (نیازمند فعال بودن پلن Blaze در پروژه Firebase)",
       ),
       ImageModelOption(
         modelId = PRO_IMAGE_MODEL,
@@ -106,19 +189,22 @@ object KeylessPublicCatalog {
         modelId = DEFAULT_CHAT_MODEL,
         displayName = "ChatGPT Free (OpenAI)",
         familyLabelFa = "خانواده GPT • بدون کلید",
-        subtitleFa = "پاسخ‌گویی رایگان به فارسی و مکالمه عمومی بدون نیاز به کلید API (دارای محدودیت نرخ)",
+        subtitleFa =
+          "پاسخ‌گویی رایگان به فارسی و مکالمه عمومی بدون نیاز به کلید API (دارای محدودیت نرخ)",
       ),
       KeylessPublicChatSpec(
         modelId = DEEPSEEK_CHAT_MODEL,
         displayName = "DeepSeek Free",
         familyLabelFa = "خانواده DeepSeek • بدون کلید",
-        subtitleFa = "مناسب استدلال، کدنویسی و تحلیل دقیق متن بدون کلید API (دارای محدودیت نرخ)",
+        subtitleFa =
+          "مناسب استدلال، کدنویسی و تحلیل دقیق متن بدون کلید API (دارای محدودیت نرخ)",
       ),
       KeylessPublicChatSpec(
         modelId = "mistral",
         displayName = "Mistral Free",
         familyLabelFa = "خانواده Mistral • بدون کلید",
-        subtitleFa = "سریع و سبک برای ترجمه، خلاصه‌سازی و گفت‌وگوی فارسی بدون کلید API",
+        subtitleFa =
+          "سریع و سبک برای ترجمه، خلاصه‌سازی و گفت‌وگوی فارسی بدون کلید API",
       ),
       KeylessPublicChatSpec(
         modelId = "qwen-coder",
@@ -134,7 +220,8 @@ object KeylessPublicCatalog {
         modelId = DEFAULT_IMAGE_MODEL,
         displayName = "FLUX Free (رایگان عمومی)",
         isFreeTier = true,
-        costNoticeFa = "ساخت تصویر رایگان بدون نیاز به کلید API (سرور عمومی با محدودیت نرخ)",
+        costNoticeFa =
+          "ساخت تصویر رایگان بدون نیاز به کلید API (سرور عمومی با محدودیت نرخ)",
       ),
       ImageModelOption(
         modelId = "turbo",
@@ -163,6 +250,12 @@ object KeylessPublicCatalog {
   fun findChatModel(modelId: String?): KeylessPublicChatSpec =
     chatModels.firstOrNull { it.modelId == modelId } ?: chatModels.first()
 
+  fun buildFailoverCandidates(preferredModelId: String?): List<String> {
+    val primary = normalizeChatModel(preferredModelId)
+    val ordered = listOf(primary) + chatModels.map { it.modelId }
+    return ordered.distinct()
+  }
+
   fun dimensionsForAspectRatio(aspectRatio: ImageAspectRatio): Pair<Int, Int> =
     when (aspectRatio) {
       ImageAspectRatio.SQUARE_1_1 -> 1024 to 1024
@@ -182,4 +275,3 @@ object KeylessPublicCatalog {
     return "$BASE_URL/image/$encodedPrompt?model=$safeModel&width=$width&height=$height&nologo=true"
   }
 }
-

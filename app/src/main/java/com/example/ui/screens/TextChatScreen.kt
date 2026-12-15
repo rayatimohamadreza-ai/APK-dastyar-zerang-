@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
+import android.content.Intent
 import android.net.Uri
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -8,9 +12,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,6 +26,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -42,6 +50,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -54,8 +63,11 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -64,6 +76,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -100,6 +114,8 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.net.toUri
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.local.ChatMessageEntity
@@ -108,9 +124,12 @@ import com.example.model.AiEngineMode
 import com.example.model.AiModelInfo
 import com.example.model.ApiProfileUi
 import com.example.model.BuiltInGeminiCatalog
+import com.example.model.ChatGroundingPayload
 import com.example.model.KeylessPublicCatalog
+import com.example.model.PersianResponseSpeedMode
 import com.example.model.PromptCategory
 import com.example.model.TtsPlaybackStatus
+import com.example.model.WebGroundingSource
 import com.example.ui.components.PastConversationsSheet
 import com.example.ui.components.PromptLibrarySheet
 import com.example.ui.components.StageStatusPill
@@ -141,6 +160,8 @@ fun TextChatScreen(
   onShareMessage: (ChatMessageEntity) -> Unit,
   onShareConversation: () -> Unit,
   onSelectBuiltInGemini: (String) -> Unit = {},
+  onToggleWebSearch: () -> Unit = {},
+  onSelectSpeedMode: (PersianResponseSpeedMode) -> Unit = {},
   onSelectKeylessModel: (String) -> Unit = {},
   onSelectProfile: (Long) -> Unit,
   onSelectModel: (Long, String) -> Unit,
@@ -251,8 +272,18 @@ fun TextChatScreen(
             )
             val modelLabel =
               when (activeEngine) {
-                AiEngineMode.BUILT_IN_GEMINI ->
-                  "Gemini داخلی • ${uiState.settings.builtInGeminiModelId}"
+                AiEngineMode.BUILT_IN_GEMINI -> {
+                  val effectiveModelId =
+                    if (uiState.settings.responseSpeedMode == PersianResponseSpeedMode.FAST) {
+                      BuiltInGeminiCatalog.LITE_TEXT_MODEL
+                    } else {
+                      uiState.settings.builtInGeminiModelId
+                    }
+                  val webStateLabel =
+                    if (uiState.settings.builtInWebSearchEnabled) "جستجوی گوگل فعال"
+                    else "بدون جستجوی وب"
+                  "Gemini داخلی • $effectiveModelId • $webStateLabel"
+                }
                 AiEngineMode.KEYLESS_PUBLIC ->
                   "${KeylessPublicCatalog.findChatModel(uiState.settings.keylessChatModelId).displayName} • رایگان"
                 AiEngineMode.CUSTOM_PROFILE -> {
@@ -376,6 +407,25 @@ fun TextChatScreen(
             .fillMaxSize()
             .padding(bottom = bottomBarPadding + 16.dp)
       ) {
+        val activeEngine =
+          if (uiState.settings.aiEngineMode == AiEngineMode.CUSTOM_PROFILE && uiState.activeProfile == null) {
+            AiEngineMode.BUILT_IN_GEMINI
+          } else {
+            uiState.settings.aiEngineMode
+          }
+
+        OnlineSearchAndSpeedControlBar(
+          activeEngine = activeEngine,
+          webSearchEnabled = uiState.settings.builtInWebSearchEnabled,
+          speedMode = uiState.settings.responseSpeedMode,
+          accentColor = primary,
+          onToggleWebSearch = onToggleWebSearch,
+          onSelectSpeedMode = onSelectSpeedMode,
+          onSwitchToBuiltInGemini = {
+            onSelectBuiltInGemini(uiState.settings.builtInGeminiModelId)
+          },
+        )
+
         if (uiState.fallbackNotice != null) {
           Surface(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -452,9 +502,13 @@ fun TextChatScreen(
                       Text("سلام! چطور کمکتان کنم؟", style = MaterialTheme.typography.titleMedium)
                       Text(
                         text =
-                          "سوال بپرسید، فایل یا عکس بفرستید یا از الگوهای آماده استفاده کنید.",
+                          "سوال بپرسید، فایل یا عکس بفرستید یا با جستجوی آنلاین گوگل پاسخ لحظه‌ای و دقیق فارسی بگیرید.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      )
+                      QuickOnlineSearchStarters(
+                        accentColor = primary,
+                        onSelectPrompt = onSendMessage,
                       )
                       OutlinedButton(
                         onClick = { showPromptLibrary = true },
@@ -536,6 +590,7 @@ fun TextChatScreen(
                         content = uiState.streamingReplyText,
                         modelUsed = uiState.streamingModelLabel,
                         isError = false,
+                        groundingJson = uiState.streamingGroundingJson,
                         timestamp = 0L,
                       ),
                     accentColor = primary,
@@ -555,12 +610,24 @@ fun TextChatScreen(
 
               if (uiState.isGenerating) {
                 item {
+                  val progressLabel =
+                    if (activeEngine == AiEngineMode.BUILT_IN_GEMINI &&
+                      uiState.settings.builtInWebSearchEnabled &&
+                      uiState.streamingReplyText.isBlank()
+                    ) {
+                      "در حال جستجوی آنلاین گوگل و آماده‌سازی پاسخ دقیق..."
+                    } else {
+                      "در حال دریافت پاسخ سریع و دقیق..."
+                    }
                   Row(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                   ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                      modifier = Modifier.weight(1f),
+                      verticalAlignment = Alignment.CenterVertically,
+                    ) {
                       CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
@@ -568,9 +635,11 @@ fun TextChatScreen(
                       )
                       Spacer(modifier = Modifier.width(8.dp))
                       Text(
-                        text = "در حال دریافت پاسخ...",
+                        text = progressLabel,
                         style = MaterialTheme.typography.labelMedium,
                         color = primary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                       )
                     }
 
@@ -607,7 +676,7 @@ fun TextChatScreen(
                 color = ZirakSurfaceElevated.copy(alpha = 0.95f),
                 border = BorderStroke(1.dp, primary.copy(alpha = 0.6f)),
                 tonalElevation = 6.dp,
-                modifier = Modifier.size(44.dp).testTag("chat_scroll_to_bottom_button"),
+                modifier = Modifier.size(48.dp).testTag("chat_scroll_to_bottom_button"),
               ) {
                 Box(contentAlignment = Alignment.Center) {
                   Icon(
@@ -776,7 +845,10 @@ fun TextChatScreen(
                       color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                   }
-                  IconButton(onClick = onClearAttachment) {
+                  IconButton(
+                    onClick = onClearAttachment,
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                  ) {
                     Icon(Icons.Rounded.Close, contentDescription = "حذف فایل پیوست")
                   }
                 }
@@ -1075,6 +1147,24 @@ private fun ChatMessageBubble(
           )
         }
 
+        val groundingPayload =
+          remember(message.groundingJson) {
+            if (!isUser && !message.isError) ChatGroundingPayload.decode(message.groundingJson)
+            else null
+          }
+        if (groundingPayload != null &&
+          (groundingPayload.usedWebSearch ||
+            groundingPayload.sources.isNotEmpty() ||
+            !groundingPayload.searchEntryPointHtml.isNullOrBlank())
+        ) {
+          Spacer(modifier = Modifier.height(10.dp))
+          GroundingSourcesSection(
+            messageId = message.id,
+            payload = groundingPayload,
+            accentColor = accentColor,
+          )
+        }
+
         if ((message.content.isNotBlank() || hasAttachment) && !message.isError) {
           Spacer(modifier = Modifier.height(6.dp))
           Row(
@@ -1145,6 +1235,332 @@ private fun ChatMessageBubble(
       }
     }
   }
+}
+
+@Composable
+private fun OnlineSearchAndSpeedControlBar(
+  activeEngine: AiEngineMode,
+  webSearchEnabled: Boolean,
+  speedMode: PersianResponseSpeedMode,
+  accentColor: Color,
+  onToggleWebSearch: () -> Unit,
+  onSelectSpeedMode: (PersianResponseSpeedMode) -> Unit,
+  onSwitchToBuiltInGemini: () -> Unit,
+) {
+  Row(
+    modifier =
+      Modifier.fillMaxWidth()
+        .horizontalScroll(rememberScrollState())
+        .padding(horizontal = 16.dp, vertical = 4.dp),
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    if (activeEngine == AiEngineMode.BUILT_IN_GEMINI) {
+      FilterChip(
+        selected = webSearchEnabled,
+        onClick = onToggleWebSearch,
+        modifier = Modifier.minimumInteractiveComponentSize().testTag("web_search_toggle_chip"),
+        leadingIcon = {
+          Icon(
+            imageVector = Icons.Rounded.Public,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp),
+          )
+        },
+        label = {
+          Text(
+            text = if (webSearchEnabled) "جستجوی آنلاین گوگل: روشن" else "جستجوی آنلاین گوگل: خاموش",
+            style = MaterialTheme.typography.labelMedium,
+          )
+        },
+        colors =
+          FilterChipDefaults.filterChipColors(
+            selectedContainerColor = NeonGreen.copy(alpha = 0.18f),
+            selectedLabelColor = NeonGreen,
+            selectedLeadingIconColor = NeonGreen,
+          ),
+      )
+
+      PersianResponseSpeedMode.entries.forEach { mode ->
+        val selected = mode == speedMode
+        val icon =
+          when (mode) {
+            PersianResponseSpeedMode.FAST -> Icons.Rounded.Bolt
+            PersianResponseSpeedMode.BALANCED -> Icons.Rounded.Speed
+            PersianResponseSpeedMode.DEEP -> Icons.Rounded.Psychology
+          }
+        FilterChip(
+          selected = selected,
+          onClick = { onSelectSpeedMode(mode) },
+          modifier =
+            Modifier.minimumInteractiveComponentSize().testTag("speed_mode_${mode.id}"),
+          leadingIcon = {
+            Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(16.dp))
+          },
+          label = { Text(text = mode.labelFa, style = MaterialTheme.typography.labelMedium) },
+          colors =
+            FilterChipDefaults.filterChipColors(
+              selectedContainerColor = accentColor.copy(alpha = 0.18f),
+              selectedLabelColor = accentColor,
+              selectedLeadingIconColor = accentColor,
+            ),
+        )
+      }
+    } else {
+      FilterChip(
+        selected = false,
+        onClick = onSwitchToBuiltInGemini,
+        modifier =
+          Modifier.minimumInteractiveComponentSize().testTag("switch_to_builtin_search_chip"),
+        leadingIcon = {
+          Icon(
+            imageVector = Icons.Rounded.Public,
+            contentDescription = null,
+            tint = NeonGreen,
+            modifier = Modifier.size(16.dp),
+          )
+        },
+        label = {
+          Text(
+            text = "فعال‌سازی Gemini + جستجوی آنلاین گوگل",
+            style = MaterialTheme.typography.labelMedium,
+            color = NeonGreen,
+          )
+        },
+      )
+    }
+  }
+}
+
+@Composable
+private fun QuickOnlineSearchStarters(
+  accentColor: Color,
+  onSelectPrompt: (String) -> Unit,
+) {
+  val quickQueries =
+    remember {
+      listOf(
+        "قیمت روز طلا و ارز امروز در بازار ایران چقدر است؟",
+        "مهم‌ترین اخبار فناوری و هوش مصنوعی امروز را خلاصه کن",
+        "وضعیت آب‌وهوای امروز تهران و پیش‌بینی فردا چیست؟",
+      )
+    }
+
+  Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Icon(
+        imageVector = Icons.Rounded.Public,
+        contentDescription = null,
+        tint = NeonGreen,
+        modifier = Modifier.size(16.dp),
+      )
+      Spacer(modifier = Modifier.width(6.dp))
+      Text(
+        text = "جستجوی سریع آنلاین با گوگل:",
+        style = MaterialTheme.typography.labelLarge,
+        color = NeonGreen,
+      )
+    }
+    quickQueries.forEachIndexed { index, query ->
+      Surface(
+        onClick = { onSelectPrompt(query) },
+        modifier =
+          Modifier.fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .testTag("quick_online_search_$index"),
+        shape = RoundedCornerShape(12.dp),
+        color = ZirakSurfaceElevated.copy(alpha = 0.85f),
+        border = BorderStroke(0.8.dp, accentColor.copy(alpha = 0.3f)),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Search,
+            contentDescription = null,
+            tint = accentColor,
+            modifier = Modifier.size(16.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text = query,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+          )
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GroundingSourcesSection(
+  messageId: Long,
+  payload: ChatGroundingPayload,
+  accentColor: Color,
+) {
+  val context = LocalContext.current
+
+  Surface(
+    modifier = Modifier.fillMaxWidth().testTag("grounding_sources_card_$messageId"),
+    shape = RoundedCornerShape(14.dp),
+    color = ZirakBgDeep.copy(alpha = 0.72f),
+    border = BorderStroke(0.9.dp, NeonGreen.copy(alpha = 0.4f)),
+  ) {
+    Column(
+      modifier = Modifier.padding(10.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+          imageVector = Icons.Rounded.Public,
+          contentDescription = null,
+          tint = NeonGreen,
+          modifier = Modifier.size(16.dp),
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+          text = "پاسخ مستند با جستجوی آنلاین گوگل",
+          style = MaterialTheme.typography.labelLarge,
+          color = NeonGreen,
+        )
+      }
+
+      if (payload.searchQueries.isNotEmpty()) {
+        Text(
+          text = "عبارت‌های جستجو: ${payload.searchQueries.joinToString(" • ")}",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+
+      if (payload.sources.isNotEmpty()) {
+        Text(
+          text = "منابع آنلاین (${payload.sources.size}):",
+          style = MaterialTheme.typography.labelMedium,
+          color = accentColor,
+        )
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          payload.sources.forEachIndexed { idx, source ->
+            GroundingSourceChip(
+              source = source,
+              accentColor = accentColor,
+              onOpen = {
+                runCatching {
+                  val intent =
+                    Intent(Intent.ACTION_VIEW, source.uri.toUri()).apply {
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                  context.startActivity(intent)
+                }
+              },
+              modifier = Modifier.testTag("grounding_source_${messageId}_$idx"),
+            )
+          }
+        }
+      }
+
+      val entryHtml = payload.searchEntryPointHtml
+      if (!entryHtml.isNullOrBlank()) {
+        GoogleSearchSuggestionsWebView(renderedHtml = entryHtml)
+      }
+    }
+  }
+}
+
+@Composable
+private fun GroundingSourceChip(
+  source: WebGroundingSource,
+  accentColor: Color,
+  onOpen: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val label = source.title.ifBlank { source.domain.ifBlank { "منبع وب" } }
+  Surface(
+    onClick = onOpen,
+    modifier = modifier.minimumInteractiveComponentSize(),
+    shape = RoundedCornerShape(10.dp),
+    color = ZirakSurfaceElevated.copy(alpha = 0.9f),
+    border = BorderStroke(0.8.dp, accentColor.copy(alpha = 0.42f)),
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Column(modifier = Modifier.widthIn(max = 220.dp)) {
+        Text(
+          text = label,
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        if (source.domain.isNotBlank()) {
+          Text(
+            text = source.domain,
+            style = MaterialTheme.typography.labelSmall,
+            color = accentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+      Spacer(modifier = Modifier.width(6.dp))
+      Icon(
+        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+        contentDescription = "باز کردن منبع در مرورگر",
+        tint = accentColor,
+        modifier = Modifier.size(14.dp),
+      )
+    }
+  }
+}
+
+@Composable
+private fun GoogleSearchSuggestionsWebView(renderedHtml: String) {
+  val context = LocalContext.current
+  AndroidView(
+    factory = { ctx ->
+      WebView(ctx).apply {
+        setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        settings.javaScriptEnabled = false
+        settings.loadsImagesAutomatically = true
+        webViewClient =
+          object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+              view: WebView?,
+              request: WebResourceRequest?,
+            ): Boolean {
+              val url = request?.url ?: return false
+              runCatching {
+                val intent =
+                  Intent(Intent.ACTION_VIEW, url).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                context.startActivity(intent)
+              }
+              return true
+            }
+          }
+      }
+    },
+    update = { webView ->
+      webView.loadDataWithBaseURL(
+        "https://www.google.com",
+        renderedHtml,
+        "text/html",
+        "UTF-8",
+        null,
+      )
+    },
+    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp, max = 140.dp),
+  )
 }
 
 @Composable

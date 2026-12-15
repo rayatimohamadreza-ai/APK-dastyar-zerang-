@@ -8,42 +8,69 @@ import androidx.core.net.toUri
 import com.example.audio.WavAudioUtils
 import com.example.files.ImageStorageManager
 import com.example.model.BuiltInGeminiCatalog
+import com.example.model.ChatGroundingPayload
 import com.example.model.ImageAspectRatio
+import com.example.model.PersianResponseSpeedMode
+import com.example.model.WebGroundingSource
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.AspectRatio
 import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.GroundingMetadata
 import com.google.firebase.ai.type.ImageConfig
 import com.google.firebase.ai.type.ImagePart
 import com.google.firebase.ai.type.ImageSize
 import com.google.firebase.ai.type.InlineDataPart
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.SpeechConfig
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.Voice
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
 import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 private const val TAG = "FirebaseAiLogicClient"
-private const val INFERENCE_TIMEOUT_MS = 45_000L
-private const val STREAM_TIMEOUT_MS = 30_000L
-private const val UNARY_FALLBACK_TIMEOUT_MS = 22_000L
-private const val LITE_FALLBACK_TIMEOUT_MS = 20_000L
-private const val TTS_SYNTHESIS_TIMEOUT_MS = 18_000L
+private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val PRIMARY_SEARCH_STREAM_TIMEOUT_MS = 28_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val IMAGE_GENERATION_TIMEOUT_MS = 65_000L
+private const val TTS_SYNTHESIS_TIMEOUT_MS = 22_000L
 private const val MAX_INLINE_AUDIO_BYTES = 18 * 1024 * 1024
 private const val MAX_INLINE_DOCUMENT_BYTES = 18 * 1024 * 1024
+
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_SERVER_ERROR_PHRASES =
+  listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded",
+  )
 
 data class ChatHistoryTurn(
   val role: String, // "USER" or "ASSISTANT"
@@ -53,23 +80,89 @@ data class ChatHistoryTurn(
   val attachmentDisplayName: String? = null,
 )
 
+data class BuiltInGeminiStreamEvent(
+  val accumulatedText: String,
+  val modelUsed: String,
+  val grounding: ChatGroundingPayload? = null,
+  val usedFallbackModel: Boolean = false,
+)
+
 class FirebaseAiLogicClient(private val context: Context) {
 
-  // Lazy baseline model so Firebase.ai is never evaluated eagerly during construction
+  // Lazy baseline model with explicit ThinkingLevel.LOW so Firebase.ai is evaluated on first inference
   private val defaultBaselineModel: GenerativeModel by lazy {
-    Firebase.ai.generativeModel(modelName = BuiltInGeminiCatalog.DEFAULT_TEXT_MODEL)
+    Firebase.ai.generativeModel(
+      modelName = BuiltInGeminiCatalog.DEFAULT_TEXT_MODEL,
+      generationConfig =
+        generationConfig { thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW } },
+    )
   }
 
-  private fun createChatModel(modelId: String, systemPrompt: String): GenerativeModel {
+  private fun resolveThinkingLevel(
+    modelId: String,
+    speedMode: PersianResponseSpeedMode,
+  ): ThinkingLevel {
+    return when (modelId) {
+      BuiltInGeminiCatalog.LITE_TEXT_MODEL ->
+        when (speedMode) {
+          PersianResponseSpeedMode.FAST,
+          PersianResponseSpeedMode.BALANCED -> ThinkingLevel.MINIMAL
+          PersianResponseSpeedMode.DEEP -> ThinkingLevel.LOW
+        }
+      else ->
+        // gemini-4-hydrogen, gemini-3.8-flash, and gemini-4-argon reject MINIMAL with HTTP 400
+        when (speedMode) {
+          PersianResponseSpeedMode.FAST,
+          PersianResponseSpeedMode.BALANCED -> ThinkingLevel.LOW
+          PersianResponseSpeedMode.DEEP -> ThinkingLevel.MEDIUM
+        }
+    }
+  }
+
+  private fun createChatModel(
+    modelId: String,
+    systemPrompt: String,
+    speedMode: PersianResponseSpeedMode = PersianResponseSpeedMode.BALANCED,
+    enableWebSearch: Boolean = false,
+  ): GenerativeModel {
     val safeModel = BuiltInGeminiCatalog.normalizeTextModel(modelId)
-    if (safeModel == BuiltInGeminiCatalog.DEFAULT_TEXT_MODEL && systemPrompt.isBlank()) {
+    val level = resolveThinkingLevel(safeModel, speedMode)
+    if (
+      safeModel == BuiltInGeminiCatalog.DEFAULT_TEXT_MODEL &&
+        systemPrompt.isBlank() &&
+        level == ThinkingLevel.LOW &&
+        !enableWebSearch
+    ) {
       return defaultBaselineModel
     }
     return Firebase.ai.generativeModel(
       modelName = safeModel,
+      generationConfig = generationConfig { thinkingConfig = thinkingConfig { thinkingLevel = level } },
+      tools = if (enableWebSearch) listOf(Tool.googleSearch()) else null,
       systemInstruction =
         if (systemPrompt.isNotBlank()) content { text(systemPrompt) } else null,
     )
+  }
+
+  private fun isTransientAiFailure(e: Exception): Boolean {
+    if (e is RequestTimeoutException || e is QuotaExceededException) {
+      return true
+    }
+    if (e is ServerException) {
+      val message = e.message.orEmpty().lowercase()
+      if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+        return false
+      }
+      return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+        TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+    }
+    return false
+  }
+
+  private fun isSearchToolRejection(e: Exception): Boolean {
+    val msg = e.message.orEmpty().lowercase()
+    return ("400" in msg || "invalid" in msg || "unsupported" in msg) &&
+      ("tool" in msg || "search" in msg || "grounding" in msg || "mime" in msg)
   }
 
   fun generateChatStream(
@@ -77,166 +170,321 @@ class FirebaseAiLogicClient(private val context: Context) {
     systemPrompt: String,
     history: List<ChatHistoryTurn>,
   ): Flow<String> =
+    generateGroundedChatStream(
+        modelId = modelId,
+        systemPrompt = systemPrompt,
+        history = history,
+        enableWebSearch = false,
+        speedMode = PersianResponseSpeedMode.BALANCED,
+      )
+      .map { it.accumulatedText }
+
+  fun generateGroundedChatStream(
+    modelId: String,
+    systemPrompt: String,
+    history: List<ChatHistoryTurn>,
+    enableWebSearch: Boolean,
+    speedMode: PersianResponseSpeedMode,
+  ): Flow<BuiltInGeminiStreamEvent> =
     flow {
-      val safeModel = BuiltInGeminiCatalog.normalizeTextModel(modelId)
-      val model = createChatModel(safeModel, systemPrompt)
+      val requestedSafeModel = BuiltInGeminiCatalog.normalizeTextModel(modelId)
+      val primaryModelId =
+        if (speedMode == PersianResponseSpeedMode.FAST) {
+          BuiltInGeminiCatalog.LITE_TEXT_MODEL
+        } else {
+          requestedSafeModel
+        }
       val contents = buildContents(history)
       if (contents.isEmpty()) {
         throw IllegalArgumentException("متن یا تصویر ورودی برای ارسال به Gemini خالی است.")
       }
 
-      val accumulated = StringBuilder()
-      var timedOutWithoutChunks = false
-      try {
-        withTimeout(STREAM_TIMEOUT_MS) {
-          model.generateContentStream(contents).collect { chunk ->
-            val partText = chunk.text.orEmpty()
-            if (partText.isNotEmpty()) {
-              accumulated.append(partText)
-              emit(accumulated.toString())
+      val primaryTimeout =
+        if (enableWebSearch) PRIMARY_SEARCH_STREAM_TIMEOUT_MS else PRIMARY_TIMEOUT_MS
+
+      suspend fun streamWithModel(
+        targetModelId: String,
+        useSearchTool: Boolean,
+        timeoutMs: Long,
+        isFallback: Boolean,
+      ): BuiltInGeminiStreamEvent? {
+        val model =
+          createChatModel(
+            modelId = targetModelId,
+            systemPrompt = systemPrompt,
+            speedMode = speedMode,
+            enableWebSearch = useSearchTool,
+          )
+        val accumulated = StringBuilder()
+        val accumulator = GroundingAccumulator()
+        var lastEmittedTextLength = 0
+        var lastEmittedSourceCount = 0
+        var lastEmittedQueryCount = 0
+        var lastEmittedEntryPoint = false
+
+        try {
+          withTimeout(timeoutMs) {
+            model.generateContentStream(contents).collect { chunk ->
+              val delta = chunk.text
+              if (!delta.isNullOrEmpty()) {
+                accumulated.append(delta)
+              }
+              chunk.candidates.firstOrNull()?.groundingMetadata?.let { gm ->
+                accumulator.merge(gm)
+              }
+
+              val currentGrounding = accumulator.snapshot(usedWebSearchDefault = useSearchTool)
+              val hasNewText = accumulated.length > lastEmittedTextLength
+              val hasNewGrounding =
+                currentGrounding != null &&
+                  (currentGrounding.sources.size > lastEmittedSourceCount ||
+                    currentGrounding.searchQueries.size > lastEmittedQueryCount ||
+                    (!currentGrounding.searchEntryPointHtml.isNullOrBlank() && !lastEmittedEntryPoint))
+
+              if (accumulated.isNotEmpty() && (hasNewText || hasNewGrounding)) {
+                lastEmittedTextLength = accumulated.length
+                lastEmittedSourceCount = currentGrounding?.sources?.size ?: 0
+                lastEmittedQueryCount = currentGrounding?.searchQueries?.size ?: 0
+                lastEmittedEntryPoint = !currentGrounding?.searchEntryPointHtml.isNullOrBlank()
+                emit(
+                  BuiltInGeminiStreamEvent(
+                    accumulatedText = accumulated.toString(),
+                    modelUsed = targetModelId,
+                    grounding = currentGrounding,
+                    usedFallbackModel = isFallback,
+                  )
+                )
+              }
             }
           }
-        }
-        if (accumulated.isBlank()) {
-          // Empty SSE response: fall back to unary request cleanly
-          timedOutWithoutChunks = true
-        }
-      } catch (ce: CancellationException) {
-        if (ce is TimeoutCancellationException) {
-          if (accumulated.isNotBlank()) {
-            Log.w(TAG, "Stream ended on timeout after partial output for $safeModel; returning accumulated text.")
-            return@flow
+          if (accumulated.isBlank()) {
+            return null
           }
-          Log.w(TAG, "Stream timed out before first chunk for $safeModel; trying unary/lite fallback.")
-          timedOutWithoutChunks = true
-        } else {
-          throw ce
+          return BuiltInGeminiStreamEvent(
+            accumulatedText = accumulated.toString(),
+            modelUsed = targetModelId,
+            grounding = accumulator.snapshot(usedWebSearchDefault = useSearchTool),
+            usedFallbackModel = isFallback,
+          )
+        } catch (tce: TimeoutCancellationException) {
+          if (accumulated.isNotBlank()) {
+            Log.w(
+              TAG,
+              "Stream ended on timeout after partial output for $targetModelId; keeping accumulated text.",
+            )
+            return BuiltInGeminiStreamEvent(
+              accumulatedText = accumulated.toString(),
+              modelUsed = targetModelId,
+              grounding = accumulator.snapshot(usedWebSearchDefault = useSearchTool),
+              usedFallbackModel = isFallback,
+            )
+          }
+          throw tce
         }
-      } catch (qe: QuotaExceededException) {
-        Log.e(TAG, "Quota exceeded on Firebase AI Logic ($safeModel)", qe)
-        throw IllegalStateException(
-          "سهمیه استفاده از مدل $safeModel موقتاً تکمیل شده یا نیازمند پلن Blaze در Firebase است: ${qe.localizedMessage.orEmpty()}",
-          qe,
-        )
-      } catch (e: Exception) {
-        Log.e(TAG, "Firebase AI streaming failed ($safeModel)", e)
-        throw IllegalStateException(formatFirebaseError(e), e)
       }
 
-      if (timedOutWithoutChunks) {
-        val recovered = recoverChatViaUnaryOrLite(safeModel, systemPrompt, contents)
-        if (recovered.isBlank()) {
-          throw IllegalStateException("مدل Gemini پاسخ متنی معتبری برنگرداند.")
+      var primaryCompleted: BuiltInGeminiStreamEvent? = null
+      var shouldFailoverToLite = false
+
+      try {
+        primaryCompleted =
+          streamWithModel(
+            targetModelId = primaryModelId,
+            useSearchTool = enableWebSearch,
+            timeoutMs = primaryTimeout,
+            isFallback = false,
+          )
+        if (primaryCompleted == null) {
+          shouldFailoverToLite = true
         }
-        emit(recovered)
+      } catch (tce: TimeoutCancellationException) {
+        currentCoroutineContext().ensureActive()
+        Log.w(TAG, "Primary stream timed out for $primaryModelId; evaluating failover.", tce)
+        shouldFailoverToLite = true
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        if (enableWebSearch && isSearchToolRejection(e)) {
+          Log.w(TAG, "Search tool rejected for payload on $primaryModelId; retrying without search tool.", e)
+          primaryCompleted =
+            streamWithModel(
+              targetModelId = primaryModelId,
+              useSearchTool = false,
+              timeoutMs = primaryTimeout,
+              isFallback = false,
+            )
+          if (primaryCompleted == null) {
+            shouldFailoverToLite = true
+          }
+        } else if (isTransientAiFailure(e)) {
+          Log.w(TAG, "Primary model hit transient error ($primaryModelId); failing over.", e)
+          shouldFailoverToLite = true
+        } else {
+          Log.e(TAG, "Firebase AI non-transient streaming error ($primaryModelId)", e)
+          throw IllegalStateException(formatFirebaseError(e), e)
+        }
+      }
+
+      if (shouldFailoverToLite) {
+        currentCoroutineContext().ensureActive()
+        val fallbackModelId = BuiltInGeminiCatalog.LITE_TEXT_MODEL
+        if (primaryModelId == fallbackModelId) {
+          // Retry once cleanly via unary on lite model if SSE produced empty/timeout
+          val unaryReply =
+            recoverViaUnary(
+              modelId = fallbackModelId,
+              systemPrompt = systemPrompt,
+              contents = contents,
+              speedMode = speedMode,
+              enableWebSearch = enableWebSearch,
+              timeoutMs = FALLBACK_TIMEOUT_MS,
+              isFallback = false,
+            )
+          emit(unaryReply)
+        } else {
+          val fallbackStreamed =
+            try {
+              streamWithModel(
+                targetModelId = fallbackModelId,
+                useSearchTool = enableWebSearch,
+                timeoutMs = FALLBACK_TIMEOUT_MS,
+                isFallback = true,
+              )
+            } catch (tce: TimeoutCancellationException) {
+              Log.e(TAG, "Fallback stream timed out for $fallbackModelId", tce)
+              throw IllegalStateException(
+                "دریافت پاسخ از Gemini بیش از حد طول کشید. لطفاً اتصال اینترنت را بررسی کرده و دوباره تلاش کنید.",
+                tce,
+              )
+            } catch (ce: CancellationException) {
+              throw ce
+            } catch (e: Exception) {
+              Log.e(TAG, "Fallback stream failed for $fallbackModelId", e)
+              throw IllegalStateException(formatFirebaseError(e), e)
+            }
+
+          if (fallbackStreamed == null) {
+            val unaryReply =
+              recoverViaUnary(
+                modelId = fallbackModelId,
+                systemPrompt = systemPrompt,
+                contents = contents,
+                speedMode = speedMode,
+                enableWebSearch = enableWebSearch,
+                timeoutMs = FALLBACK_TIMEOUT_MS,
+                isFallback = true,
+              )
+            emit(unaryReply)
+          }
+        }
       }
     }.flowOn(Dispatchers.IO)
 
-  private suspend fun recoverChatViaUnaryOrLite(
-    primaryModelId: String,
+  private suspend fun recoverViaUnary(
+    modelId: String,
     systemPrompt: String,
     contents: List<Content>,
-  ): String {
-    try {
-      val primaryModel = createChatModel(primaryModelId, systemPrompt)
-      val response =
-        withTimeout(UNARY_FALLBACK_TIMEOUT_MS) {
-          primaryModel.generateContent(contents)
-        }
+    speedMode: PersianResponseSpeedMode,
+    enableWebSearch: Boolean,
+    timeoutMs: Long,
+    isFallback: Boolean,
+  ): BuiltInGeminiStreamEvent {
+    return try {
+      val model = createChatModel(modelId, systemPrompt, speedMode, enableWebSearch)
+      val response = withTimeout(timeoutMs) { model.generateContent(contents) }
       val reply = response.text?.trim().orEmpty()
-      if (reply.isNotBlank()) return reply
-    } catch (ce: CancellationException) {
-      if (ce !is TimeoutCancellationException) throw ce
-      Log.w(TAG, "Unary fallback also timed out for $primaryModelId")
-    } catch (qe: QuotaExceededException) {
-      throw IllegalStateException(
-        "سهمیه استفاده از مدل $primaryModelId موقتاً تکمیل شده است: ${qe.localizedMessage.orEmpty()}",
-        qe,
+      if (reply.isBlank()) {
+        throw IllegalStateException("مدل Gemini پاسخ متنی معتبری برنگرداند.")
+      }
+      val acc = GroundingAccumulator()
+      response.candidates.firstOrNull()?.groundingMetadata?.let { acc.merge(it) }
+      BuiltInGeminiStreamEvent(
+        accumulatedText = reply,
+        modelUsed = modelId,
+        grounding = acc.snapshot(usedWebSearchDefault = enableWebSearch),
+        usedFallbackModel = isFallback,
       )
+    } catch (tce: TimeoutCancellationException) {
+      Log.e(TAG, "Unary generation timed out for $modelId", tce)
+      throw IllegalStateException(
+        "دریافت پاسخ از Gemini بیش از حد طول کشید. لطفاً اتصال اینترنت را بررسی کرده و دوباره تلاش کنید.",
+        tce,
+      )
+    } catch (ce: CancellationException) {
+      throw ce
     } catch (e: Exception) {
-      if (primaryModelId == BuiltInGeminiCatalog.LITE_TEXT_MODEL) {
-        throw IllegalStateException(formatFirebaseError(e), e)
-      }
-      Log.w(TAG, "Unary fallback failed for $primaryModelId; trying lite model", e)
+      Log.e(TAG, "Unary generation failed for $modelId", e)
+      throw IllegalStateException(formatFirebaseError(e), e)
     }
-
-    if (primaryModelId != BuiltInGeminiCatalog.LITE_TEXT_MODEL) {
-      try {
-        val liteModel = createChatModel(BuiltInGeminiCatalog.LITE_TEXT_MODEL, systemPrompt)
-        val response =
-          withTimeout(LITE_FALLBACK_TIMEOUT_MS) {
-            liteModel.generateContent(contents)
-          }
-        val reply = response.text?.trim().orEmpty()
-        if (reply.isNotBlank()) return reply
-      } catch (ce: CancellationException) {
-        if (ce is TimeoutCancellationException) {
-          Log.e(TAG, "Streaming generation and fallbacks timed out for $primaryModelId", ce)
-          throw IllegalStateException(
-            "دریافت پاسخ از Gemini بیش از حد طول کشید. لطفاً اتصال اینترنت یا VPN را بررسی کرده و دوباره تلاش کنید.",
-            ce,
-          )
-        }
-        throw ce
-      } catch (e: Exception) {
-        Log.e(TAG, "Lite fallback failed after $primaryModelId timeout", e)
-        throw IllegalStateException(formatFirebaseError(e), e)
-      }
-    }
-
-    Log.e(TAG, "Streaming generation timed out for $primaryModelId")
-    throw IllegalStateException(
-      "دریافت پاسخ از Gemini به پایان زمان مجاز رسید. لطفاً اتصال اینترنت را بررسی کرده و دوباره تلاش کنید."
-    )
   }
 
   suspend fun generateText(
     modelId: String,
     systemPrompt: String,
     history: List<ChatHistoryTurn>,
+    enableWebSearch: Boolean = false,
+    speedMode: PersianResponseSpeedMode = PersianResponseSpeedMode.BALANCED,
   ): AiCompletionResult =
     withContext(Dispatchers.IO) {
       val safeModel = BuiltInGeminiCatalog.normalizeTextModel(modelId)
-      val model = createChatModel(safeModel, systemPrompt)
+      val model = createChatModel(safeModel, systemPrompt, speedMode, enableWebSearch)
       val contents = buildContents(history)
       if (contents.isEmpty()) {
         throw IllegalArgumentException("ورودی متن خالی است.")
       }
 
       try {
-        val response =
-          withTimeout(INFERENCE_TIMEOUT_MS) {
-            model.generateContent(contents)
-          }
+        val response = withTimeout(PRIMARY_TIMEOUT_MS) { model.generateContent(contents) }
         val reply = response.text?.trim().orEmpty()
         if (reply.isBlank()) {
           throw IllegalStateException("مدل Gemini پاسخ متنی معتبری برنگرداند.")
         }
         AiCompletionResult(content = reply, modelUsed = safeModel)
-      } catch (ce: CancellationException) {
-        if (ce is TimeoutCancellationException) {
-          if (safeModel != BuiltInGeminiCatalog.LITE_TEXT_MODEL) {
-            Log.w(TAG, "Text generation timed out for $safeModel; retrying with ${BuiltInGeminiCatalog.LITE_TEXT_MODEL}")
-            val fallbackReply = recoverChatViaUnaryOrLite(BuiltInGeminiCatalog.LITE_TEXT_MODEL, systemPrompt, contents)
-            return@withContext AiCompletionResult(
-              content = fallbackReply,
-              modelUsed = BuiltInGeminiCatalog.LITE_TEXT_MODEL,
+      } catch (tce: TimeoutCancellationException) {
+        currentCoroutineContext().ensureActive()
+        if (safeModel != BuiltInGeminiCatalog.LITE_TEXT_MODEL) {
+          Log.w(TAG, "Text generation timed out for $safeModel; falling back to lite model.", tce)
+          val fallback =
+            recoverViaUnary(
+              modelId = BuiltInGeminiCatalog.LITE_TEXT_MODEL,
+              systemPrompt = systemPrompt,
+              contents = contents,
+              speedMode = PersianResponseSpeedMode.FAST,
+              enableWebSearch = enableWebSearch,
+              timeoutMs = FALLBACK_TIMEOUT_MS,
+              isFallback = true,
             )
-          }
-          Log.e(TAG, "Text generation timed out for $safeModel", ce)
-          throw IllegalStateException(
-            "دریافت پاسخ از Gemini بیش از حد طول کشید. لطفاً دوباره تلاش کنید.",
-            ce,
+          return@withContext AiCompletionResult(
+            content = fallback.accumulatedText,
+            modelUsed = fallback.modelUsed,
           )
         }
-        throw ce
-      } catch (qe: QuotaExceededException) {
-        Log.e(TAG, "Quota exceeded for $safeModel", qe)
+        Log.e(TAG, "Text generation timed out for $safeModel", tce)
         throw IllegalStateException(
-          "سهمیه مدل $safeModel تکمیل شده است: ${qe.localizedMessage.orEmpty()}",
-          qe,
+          "دریافت پاسخ از Gemini بیش از حد طول کشید. لطفاً دوباره تلاش کنید.",
+          tce,
         )
+      } catch (ce: CancellationException) {
+        throw ce
       } catch (e: Exception) {
+        if (isTransientAiFailure(e) && safeModel != BuiltInGeminiCatalog.LITE_TEXT_MODEL) {
+          currentCoroutineContext().ensureActive()
+          Log.w(TAG, "Transient error for $safeModel; failing over to lite model.", e)
+          val fallback =
+            recoverViaUnary(
+              modelId = BuiltInGeminiCatalog.LITE_TEXT_MODEL,
+              systemPrompt = systemPrompt,
+              contents = contents,
+              speedMode = PersianResponseSpeedMode.FAST,
+              enableWebSearch = enableWebSearch,
+              timeoutMs = FALLBACK_TIMEOUT_MS,
+              isFallback = true,
+            )
+          return@withContext AiCompletionResult(
+            content = fallback.accumulatedText,
+            modelUsed = fallback.modelUsed,
+          )
+        }
         Log.e(TAG, "Firebase AI text generation failed ($safeModel)", e)
         throw IllegalStateException(formatFirebaseError(e), e)
       }
@@ -258,7 +506,7 @@ class FirebaseAiLogicClient(private val context: Context) {
       }
 
       val safeModel = BuiltInGeminiCatalog.normalizeTextModel(modelId)
-      val model = createChatModel(safeModel, systemPrompt)
+      val model = createChatModel(safeModel, systemPrompt, PersianResponseSpeedMode.BALANCED, false)
       val previousTurns = buildContents(history)
       val audioTurn =
         content("user") {
@@ -268,39 +516,57 @@ class FirebaseAiLogicClient(private val context: Context) {
       val fullInput = previousTurns + audioTurn
 
       try {
-        val response =
-          withTimeout(INFERENCE_TIMEOUT_MS) {
-            model.generateContent(fullInput)
-          }
+        val response = withTimeout(PRIMARY_TIMEOUT_MS) { model.generateContent(fullInput) }
         val reply = response.text?.trim().orEmpty()
         if (reply.isBlank()) {
           throw IllegalStateException("مدل Gemini پاسخی برای پیام صوتی برنگرداند.")
         }
         AiCompletionResult(content = reply, modelUsed = safeModel)
-      } catch (ce: CancellationException) {
-        if (ce is TimeoutCancellationException) {
-          if (safeModel != BuiltInGeminiCatalog.LITE_TEXT_MODEL) {
-            Log.w(TAG, "Audio generation timed out for $safeModel; retrying with ${BuiltInGeminiCatalog.LITE_TEXT_MODEL}")
-            val fallbackReply = recoverChatViaUnaryOrLite(BuiltInGeminiCatalog.LITE_TEXT_MODEL, systemPrompt, fullInput)
-            return@withContext AiCompletionResult(
-              content = fallbackReply,
-              modelUsed = BuiltInGeminiCatalog.LITE_TEXT_MODEL,
+      } catch (tce: TimeoutCancellationException) {
+        currentCoroutineContext().ensureActive()
+        if (safeModel != BuiltInGeminiCatalog.LITE_TEXT_MODEL) {
+          Log.w(TAG, "Audio generation timed out for $safeModel; falling back to lite model.", tce)
+          val fallback =
+            recoverViaUnary(
+              modelId = BuiltInGeminiCatalog.LITE_TEXT_MODEL,
+              systemPrompt = systemPrompt,
+              contents = fullInput,
+              speedMode = PersianResponseSpeedMode.FAST,
+              enableWebSearch = false,
+              timeoutMs = FALLBACK_TIMEOUT_MS,
+              isFallback = true,
             )
-          }
-          Log.e(TAG, "Audio generation timed out for $safeModel", ce)
-          throw IllegalStateException(
-            "پردازش پیام صوتی در Gemini بیش از حد طول کشید. لطفاً دوباره تلاش کنید.",
-            ce,
+          return@withContext AiCompletionResult(
+            content = fallback.accumulatedText,
+            modelUsed = fallback.modelUsed,
           )
         }
-        throw ce
-      } catch (qe: QuotaExceededException) {
-        Log.e(TAG, "Quota exceeded on audio generation ($safeModel)", qe)
+        Log.e(TAG, "Audio generation timed out for $safeModel", tce)
         throw IllegalStateException(
-          "سهمیه مدل $safeModel موقتاً به پایان رسیده است: ${qe.localizedMessage.orEmpty()}",
-          qe,
+          "پردازش پیام صوتی در Gemini بیش از حد طول کشید. لطفاً دوباره تلاش کنید.",
+          tce,
         )
+      } catch (ce: CancellationException) {
+        throw ce
       } catch (e: Exception) {
+        if (isTransientAiFailure(e) && safeModel != BuiltInGeminiCatalog.LITE_TEXT_MODEL) {
+          currentCoroutineContext().ensureActive()
+          Log.w(TAG, "Audio generation hit transient error for $safeModel; failing over.", e)
+          val fallback =
+            recoverViaUnary(
+              modelId = BuiltInGeminiCatalog.LITE_TEXT_MODEL,
+              systemPrompt = systemPrompt,
+              contents = fullInput,
+              speedMode = PersianResponseSpeedMode.FAST,
+              enableWebSearch = false,
+              timeoutMs = FALLBACK_TIMEOUT_MS,
+              isFallback = true,
+            )
+          return@withContext AiCompletionResult(
+            content = fallback.accumulatedText,
+            modelUsed = fallback.modelUsed,
+          )
+        }
         Log.e(TAG, "Firebase AI audio generation failed ($safeModel)", e)
         throw IllegalStateException(formatFirebaseError(e), e)
       }
@@ -335,9 +601,7 @@ class FirebaseAiLogicClient(private val context: Context) {
 
       try {
         val response =
-          withTimeout(INFERENCE_TIMEOUT_MS) {
-            imageModel.generateContent(cleanPrompt)
-          }
+          withTimeout(IMAGE_GENERATION_TIMEOUT_MS) { imageModel.generateContent(cleanPrompt) }
         val imagePart =
           response.candidates
             .firstOrNull()
@@ -394,7 +658,6 @@ class FirebaseAiLogicClient(private val context: Context) {
       val config =
         generationConfig {
           responseModalities = listOf(ResponseModality.AUDIO)
-          // Omit explicit languageCode so Gemini 3.1 Flash TTS auto-detects Persian ("fa") cleanly.
           speechConfig = SpeechConfig(voice = Voice(geminiVoiceName))
         }
       val ttsModel =
@@ -457,7 +720,8 @@ class FirebaseAiLogicClient(private val context: Context) {
           ) -> {
             val bytes = readBytesFromUri(turn.imageUri, ImageStorageManager.MAX_TEXT_EXTRACT_BYTES)
             if (bytes != null && bytes.isNotEmpty()) {
-              val snippet = bytes.toString(Charsets.UTF_8).trim().take(ImageStorageManager.MAX_TEXT_PROMPT_CHARS)
+              val snippet =
+                bytes.toString(Charsets.UTF_8).trim().take(ImageStorageManager.MAX_TEXT_PROMPT_CHARS)
               if (snippet.isNotEmpty()) {
                 val docLabel = turn.attachmentDisplayName?.ifBlank { "سند متنی" } ?: "سند متنی"
                 extractedTextDoc = "محتوای فایل پیوست ($docLabel):\n$snippet"
@@ -475,7 +739,6 @@ class FirebaseAiLogicClient(private val context: Context) {
 
       val sdkRole = if (turn.role == "USER") "user" else "model"
       if (result.isEmpty() && sdkRole != "user") {
-        // Multi-turn Gemini requests must begin with a user turn.
         continue
       }
       result.add(
@@ -542,7 +805,7 @@ class FirebaseAiLogicClient(private val context: Context) {
 
   private fun mapAspectRatio(ratio: ImageAspectRatio): AspectRatio? {
     return when (ratio) {
-      ImageAspectRatio.SQUARE_1_1 -> null // Default 1:1 1K baseline
+      ImageAspectRatio.SQUARE_1_1 -> null
       ImageAspectRatio.LANDSCAPE_16_9 -> AspectRatio.LANDSCAPE_16x9
       ImageAspectRatio.PORTRAIT_9_16 -> AspectRatio.PORTRAIT_9x16
       ImageAspectRatio.STANDARD_4_3 -> AspectRatio.LANDSCAPE_4x3
@@ -555,10 +818,59 @@ class FirebaseAiLogicClient(private val context: Context) {
     return when {
       raw.contains("403") || raw.contains("AppCheck", ignoreCase = true) ->
         "خطای احراز هویت Firebase App Check (403): $raw"
+      raw.contains("quota", ignoreCase = true) || raw.contains("429") ->
+        "سهمیه درخواست آنلاین موقتاً پر شده است. لحظه‌ای دیگر دوباره امتحان کنید."
       raw.contains("billing", ignoreCase = true) || raw.contains("Blaze", ignoreCase = true) ->
         "این قابلیت یا مدل نیازمند فعال‌سازی پلن Blaze در Firebase است: $raw"
+      raw.contains("Unable to resolve host", ignoreCase = true) ||
+        raw.contains("Failed to connect", ignoreCase = true) ||
+        raw.contains("network", ignoreCase = true) ->
+        "اتصال اینترنت برقرار نیست یا دسترسی به سرور گوگل مسدود است. شبکه یا VPN خود را بررسی کنید."
       raw.isNotBlank() -> raw
       else -> "خطا در ارتباط با Firebase AI Logic."
+    }
+  }
+
+  private class GroundingAccumulator {
+    private val queries = LinkedHashSet<String>()
+    private val sourcesByUri = LinkedHashMap<String, WebGroundingSource>()
+    private var entryPointHtml: String? = null
+    private var sawMetadata = false
+
+    fun merge(metadata: GroundingMetadata) {
+      sawMetadata = true
+      metadata.webSearchQueries.forEach { q ->
+        val clean = q.trim()
+        if (clean.isNotEmpty()) queries.add(clean)
+      }
+      metadata.groundingChunks.forEach { chunk ->
+        val web = chunk.web ?: return@forEach
+        val uri = web.uri?.trim().orEmpty()
+        if (uri.isEmpty()) return@forEach
+        val domain = web.domain?.trim().orEmpty()
+        val title =
+          web.title?.trim().orEmpty().ifBlank { domain.ifBlank { "منبع وب" } }
+        sourcesByUri.putIfAbsent(
+          uri,
+          WebGroundingSource(title = title, uri = uri, domain = domain),
+        )
+      }
+      val rendered = metadata.searchEntryPoint?.renderedContent?.trim()
+      if (!rendered.isNullOrEmpty()) {
+        entryPointHtml = rendered
+      }
+    }
+
+    fun snapshot(usedWebSearchDefault: Boolean): ChatGroundingPayload? {
+      if (!sawMetadata && sourcesByUri.isEmpty() && queries.isEmpty() && entryPointHtml == null) {
+        return null
+      }
+      return ChatGroundingPayload(
+        searchQueries = queries.toList(),
+        sources = sourcesByUri.values.toList(),
+        searchEntryPointHtml = entryPointHtml,
+        usedWebSearch = usedWebSearchDefault || sawMetadata || sourcesByUri.isNotEmpty(),
+      )
     }
   }
 }

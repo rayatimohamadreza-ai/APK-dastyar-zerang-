@@ -18,15 +18,12 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SkipNext
@@ -36,8 +33,6 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -60,10 +55,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.model.CapturedNotificationItem
 import com.example.model.CustomAppAlias
 import com.example.model.InstalledAppEntry
 import com.example.model.MediaAction
+import com.example.model.PhoneCommandParser
 import com.example.model.SmsDraft
 import com.example.ui.components.StageStatusPill
 import com.example.ui.theme.NeonCyan
@@ -198,16 +193,26 @@ fun AlarmAndMusicSection(
           }
         }
 
+        var hourText by remember(hour) { mutableStateOf(hour.toString()) }
+        var minuteText by remember(minute) { mutableStateOf(minute.toString().padStart(2, '0')) }
+
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(10.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
           OutlinedTextField(
-            value = hour.toString(),
+            value = hourText,
             onValueChange = { raw ->
-              val v = raw.filter { it.isDigit() }.toIntOrNull() ?: 0
-              onAlarmChange(v.coerceIn(0, 23), minute, label)
+              val digitsOnly = PhoneCommandParser.normalizeDigits(raw).filter { it.isDigit() }.take(2)
+              hourText = digitsOnly
+              if (digitsOnly.isNotEmpty()) {
+                val clamped = (digitsOnly.toIntOrNull() ?: 0).coerceIn(0, 23)
+                if (clamped.toString() != digitsOnly && digitsOnly.length == 2) {
+                  hourText = clamped.toString()
+                }
+                onAlarmChange(clamped, minute, label)
+              }
             },
             label = { Text("ساعت (۰-۲۳)") },
             singleLine = true,
@@ -216,10 +221,17 @@ fun AlarmAndMusicSection(
             modifier = Modifier.weight(1f).testTag("alarm_hour_input"),
           )
           OutlinedTextField(
-            value = minute.toString().padStart(2, '0'),
+            value = minuteText,
             onValueChange = { raw ->
-              val v = raw.filter { it.isDigit() }.toIntOrNull() ?: 0
-              onAlarmChange(hour, v.coerceIn(0, 59), label)
+              val digitsOnly = PhoneCommandParser.normalizeDigits(raw).filter { it.isDigit() }.take(2)
+              minuteText = digitsOnly
+              if (digitsOnly.isNotEmpty()) {
+                val clamped = (digitsOnly.toIntOrNull() ?: 0).coerceIn(0, 59)
+                if (digitsOnly.length == 2 && clamped != (digitsOnly.toIntOrNull() ?: 0)) {
+                  minuteText = clamped.toString().padStart(2, '0')
+                }
+                onAlarmChange(hour, clamped, label)
+              }
             },
             label = { Text("دقیقه (۰-۵۹)") },
             singleLine = true,
@@ -475,179 +487,6 @@ fun AppsAndAliasesSection(
         aliasTargetApp = null
       },
     )
-  }
-}
-
-@Composable
-fun NotificationsSection(
-  isAccessGranted: Boolean,
-  notifications: List<CapturedNotificationItem>,
-  summaryText: String?,
-  isSummarizingAi: Boolean,
-  hasApiProfile: Boolean,
-  primary: Color,
-  onOpenNotificationAccessSettings: () -> Unit,
-  onSummarizeOfflineAndSpeak: (speak: Boolean) -> Unit,
-  onSummarizeWithAi: () -> Unit,
-  onClearNotifications: () -> Unit,
-) {
-  Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-    Surface(
-      modifier = Modifier.fillMaxWidth(),
-      shape = RoundedCornerShape(22.dp),
-      color = ZirakSurface.copy(alpha = 0.92f),
-      border =
-        BorderStroke(
-          1.1.dp,
-          if (isAccessGranted) NeonGreen.copy(alpha = 0.55f) else NeonError.copy(alpha = 0.50f),
-        ),
-    ) {
-      Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-              Icons.Rounded.NotificationsActive,
-              contentDescription = null,
-              tint = if (isAccessGranted) NeonGreen else NeonError,
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("دسترسی رسمی اعلان‌ها", style = MaterialTheme.typography.titleMedium)
-          }
-          StageStatusPill(
-            text = if (isAccessGranted) "مجوز فعال" else "نیاز به اجازه",
-            color = if (isAccessGranted) NeonGreen else NeonError,
-            isActive = isAccessGranted,
-          )
-        }
-
-        Text(
-          text =
-            if (isAccessGranted) {
-              "دستیار زرنگ فقط با اجازه شما اعلان‌های فعال را در حافظه موقت می‌خواند و خلاصه می‌کند."
-            } else {
-              "برای خواندن و خلاصه‌سازی اعلان‌ها، در تنظیمات اندروید گزینه «دستیار زرنگ • خواندن اعلان‌ها» را روشن کنید."
-            },
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          OutlinedButton(
-            onClick = onOpenNotificationAccessSettings,
-            modifier =
-              Modifier.weight(1f)
-                .minimumInteractiveComponentSize()
-                .testTag("open_notif_access_btn"),
-            shape = RoundedCornerShape(14.dp),
-          ) {
-            Text(if (isAccessGranted) "تنظیمات دسترسی" else "فعال‌سازی دسترسی اعلان")
-          }
-          if (notifications.isNotEmpty()) {
-            OutlinedButton(
-              onClick = onClearNotifications,
-              modifier = Modifier.minimumInteractiveComponentSize(),
-              shape = RoundedCornerShape(14.dp),
-            ) {
-              Text("پاک‌سازی")
-            }
-          }
-        }
-
-        if (isAccessGranted) {
-          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            Button(
-              onClick = { onSummarizeOfflineAndSpeak(true) },
-              modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("notif_read_offline_btn"),
-              shape = RoundedCornerShape(14.dp),
-              colors = ButtonDefaults.buttonColors(containerColor = primary, contentColor = ZirakBgDeep),
-            ) {
-              Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null)
-              Spacer(modifier = Modifier.width(4.dp))
-              Text("خلاصه آفلاین و خواندن")
-            }
-
-            OutlinedButton(
-              onClick = onSummarizeWithAi,
-              enabled = hasApiProfile && !isSummarizingAi && notifications.isNotEmpty(),
-              modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("notif_ai_summary_btn"),
-              shape = RoundedCornerShape(14.dp),
-            ) {
-              if (isSummarizingAi) {
-                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-              } else {
-                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = NeonPurple)
-              }
-              Spacer(modifier = Modifier.width(4.dp))
-              Text("خلاصه هوشمند AI")
-            }
-          }
-        }
-      }
-    }
-
-    if (!summaryText.isNullOrBlank()) {
-      Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = primary.copy(alpha = 0.12f),
-        border = BorderStroke(1.dp, primary.copy(alpha = 0.45f)),
-      ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-          Text("خلاصه اعلان‌ها", style = MaterialTheme.typography.titleMedium, color = primary)
-          Spacer(modifier = Modifier.height(6.dp))
-          Text(summaryText, style = MaterialTheme.typography.bodyMedium)
-        }
-      }
-    }
-
-    if (notifications.isEmpty()) {
-      Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = ZirakSurface.copy(alpha = 0.85f),
-      ) {
-        Text(
-          text = "هنوز اعلان جدیدی ثبت نشده است.",
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          modifier = Modifier.padding(16.dp),
-        )
-      }
-    } else {
-      notifications.forEach { item ->
-        Surface(
-          modifier = Modifier.fillMaxWidth(),
-          shape = RoundedCornerShape(16.dp),
-          color = ZirakSurface.copy(alpha = 0.90f),
-          border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
-        ) {
-          Column(modifier = Modifier.padding(12.dp)) {
-            Text(item.appName, style = MaterialTheme.typography.labelLarge, color = primary)
-            if (item.title.isNotBlank()) {
-              Text(item.title, style = MaterialTheme.typography.titleSmall)
-            }
-            if (item.text.isNotBlank()) {
-              Text(
-                item.text,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-          }
-        }
-      }
-    }
   }
 }
 

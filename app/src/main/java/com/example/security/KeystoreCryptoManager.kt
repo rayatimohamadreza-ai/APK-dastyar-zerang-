@@ -15,8 +15,9 @@ import javax.crypto.spec.GCMParameterSpec
  */
 class KeystoreCryptoManager {
 
-  private val keyStore: KeyStore =
+  private val keyStore: KeyStore by lazy {
     KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+  }
 
   private fun getOrCreateSecretKey(): SecretKey {
     val existing = keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry

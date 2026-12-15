@@ -42,7 +42,7 @@ object DeviceTtsEnvironmentHelper {
 
     val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
     val batteryIgnored =
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && powerManager != null) {
+      if (powerManager != null) {
         runCatching { powerManager.isIgnoringBatteryOptimizations(context.packageName) }
           .getOrDefault(false)
       } else {

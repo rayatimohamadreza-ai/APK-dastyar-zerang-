@@ -15,7 +15,6 @@ import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import com.example.BuildConfig
 import com.example.data.local.ChatMessageEntity
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -100,28 +99,30 @@ class ImageStorageManager(private val context: Context) {
         val safeName = sanitizeFileName(resolvedName, detectedMime)
         val targetFile = File(attachmentsDir, "att_${System.currentTimeMillis()}_$safeName")
 
-        val outBytes = ByteArrayOutputStream()
         val buffer = ByteArray(16 * 1024)
         var totalRead = 0L
 
-        resolver.openInputStream(uri)?.use { input ->
-          while (true) {
-            val read = input.read(buffer)
-            if (read <= 0) break
-            totalRead += read
-            if (totalRead > MAX_ATTACHMENT_BYTES) {
-              throw IllegalStateException("حجم فایل انتخاب‌شده بیش از سقف مجاز (۱۸ مگابایت) است.")
+        try {
+          resolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(targetFile).use { fos ->
+              while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                totalRead += read
+                if (totalRead > MAX_ATTACHMENT_BYTES) {
+                  throw IllegalStateException("حجم فایل انتخاب‌شده بیش از سقف مجاز (۱۸ مگابایت) است.")
+                }
+                fos.write(buffer, 0, read)
+              }
             }
-            outBytes.write(buffer, 0, read)
+          } ?: throw IllegalStateException("خواندن فایل انتخاب‌شده ممکن نیست.")
+
+          if (totalRead <= 0L) {
+            throw IllegalStateException("فایل انتخاب‌شده خالی است.")
           }
-        } ?: throw IllegalStateException("خواندن فایل انتخاب‌شده ممکن نیست.")
-
-        if (totalRead <= 0L) {
-          throw IllegalStateException("فایل انتخاب‌شده خالی است.")
-        }
-
-        FileOutputStream(targetFile).use { fos ->
-          fos.write(outBytes.toByteArray())
+        } catch (e: Exception) {
+          targetFile.delete()
+          throw e
         }
 
         PersistedAttachment(

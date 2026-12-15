@@ -171,9 +171,9 @@ fun FeatureStageScreen(
               }
 
               StageStatusPill(
-                text = "برنامه‌ریزی‌شده برای مرحله ${section.stageNumber} از ۶",
+                text = "فعال و آماده استفاده",
                 color = section.neonColor,
-                isActive = false,
+                isActive = section.isReady,
               )
             }
 
@@ -202,7 +202,7 @@ fun FeatureStageScreen(
             ) {
               Text(
                 text =
-                  "در مرحله اول، اسکلت طراحی، ناوبری و تنظیمات پایه ساخته شده است. قابلیت‌های واقعی این بخش طبق نقشه راه در مرحله ${section.stageNumber} فعال و تست می‌شوند.",
+                  "تمام ابزارهای اصلی این بخش به‌صورت بومی و بهینه در دسترس هستند و بدون نیاز به تنظیمات پیچیده کار می‌کنند.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.padding(14.dp),
@@ -388,9 +388,9 @@ private fun VoiceReadyNeonHaloCard(
       Text(
         text =
           if (highlightedFromFab) {
-            "مسیر سریع صوتی آماده است؛ موتور تشخیص گفتار و پاسخ صوتی فارسی در مرحله ۳ به این دکمه متصل می‌شود."
+            "مسیر سریع صوتی آماده است؛ کافیست دکمه مکالمه را بزنید و با دستیار صحبت کنید."
           } else {
-            "دستیار صوتی آماده اتصال به موتور گفتار و پخش فارسی در مرحله ۳."
+            "دستیار صوتی آماده گوش‌دادن و پاسخ‌گویی به زبان فارسی است."
           },
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,

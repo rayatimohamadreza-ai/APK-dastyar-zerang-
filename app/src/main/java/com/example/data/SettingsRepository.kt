@@ -11,6 +11,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AiEngineMode
 import com.example.model.BuiltInGeminiCatalog
 import com.example.model.KeylessPublicCatalog
+import com.example.model.PersianResponseSpeedMode
 import com.example.model.PersianVoiceProfiles
 import com.example.model.WakeWordMode
 import com.example.ui.theme.NeonAccent
@@ -46,6 +47,8 @@ data class ZirakSettingsData(
   val aiEngineMode: AiEngineMode = AiEngineMode.BUILT_IN_GEMINI,
   val keylessChatModelId: String = KeylessPublicCatalog.DEFAULT_CHAT_MODEL,
   val keylessImageModelId: String = KeylessPublicCatalog.DEFAULT_IMAGE_MODEL,
+  val builtInWebSearchEnabled: Boolean = true,
+  val responseSpeedMode: PersianResponseSpeedMode = PersianResponseSpeedMode.BALANCED,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -77,6 +80,8 @@ class SettingsRepository(private val context: Context) {
     val AI_ENGINE_MODE = stringPreferencesKey("ai_engine_mode")
     val KEYLESS_CHAT_MODEL_ID = stringPreferencesKey("keyless_chat_model_id")
     val KEYLESS_IMAGE_MODEL_ID = stringPreferencesKey("keyless_image_model_id")
+    val BUILT_IN_WEB_SEARCH_ENABLED = booleanPreferencesKey("built_in_web_search_enabled")
+    val RESPONSE_SPEED_MODE = stringPreferencesKey("response_speed_mode")
   }
 
   val settingsFlow: Flow<ZirakSettingsData> =
@@ -117,6 +122,8 @@ class SettingsRepository(private val context: Context) {
           KeylessPublicCatalog.normalizeChatModel(prefs[Keys.KEYLESS_CHAT_MODEL_ID]),
         keylessImageModelId =
           KeylessPublicCatalog.normalizeImageModel(prefs[Keys.KEYLESS_IMAGE_MODEL_ID]),
+        builtInWebSearchEnabled = prefs[Keys.BUILT_IN_WEB_SEARCH_ENABLED] ?: true,
+        responseSpeedMode = PersianResponseSpeedMode.fromId(prefs[Keys.RESPONSE_SPEED_MODE]),
       )
     }
 
@@ -242,6 +249,18 @@ class SettingsRepository(private val context: Context) {
   suspend fun setKeylessImageModelId(modelId: String) {
     context.zirakSettingsDataStore.edit { prefs ->
       prefs[Keys.KEYLESS_IMAGE_MODEL_ID] = KeylessPublicCatalog.normalizeImageModel(modelId)
+    }
+  }
+
+  suspend fun setBuiltInWebSearchEnabled(enabled: Boolean) {
+    context.zirakSettingsDataStore.edit { prefs ->
+      prefs[Keys.BUILT_IN_WEB_SEARCH_ENABLED] = enabled
+    }
+  }
+
+  suspend fun setResponseSpeedMode(mode: PersianResponseSpeedMode) {
+    context.zirakSettingsDataStore.edit { prefs ->
+      prefs[Keys.RESPONSE_SPEED_MODE] = mode.id
     }
   }
 }

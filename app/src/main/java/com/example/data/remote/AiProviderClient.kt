@@ -250,93 +250,102 @@ class AiProviderClient(private val context: Context) {
     messages: List<PromptMessagePayload>,
   ): AiCompletionResult =
     withContext(Dispatchers.IO) {
-      val safeModel = KeylessPublicCatalog.normalizeChatModel(modelId)
+      val candidates = KeylessPublicCatalog.buildFailoverCandidates(modelId)
       val baseUrl = KeylessPublicCatalog.BASE_URL
-      val payload = buildJsonObject {
-        put("model", safeModel)
-        put(
-          "messages",
-          buildJsonArray {
-            if (systemPrompt.isNotBlank()) {
-              add(
-                buildJsonObject {
-                  put("role", "system")
-                  put("content", systemPrompt)
-                }
-              )
-            }
-            messages.forEach { msg ->
-              val role = if (msg.role == "USER") "user" else "assistant"
-              if (msg.imageBase64 != null && msg.role == "USER") {
+      var sawRateLimit = false
+      var lastHttpCode = 0
+
+      for (candidateModel in candidates) {
+        val payload = buildJsonObject {
+          put("model", candidateModel)
+          put(
+            "messages",
+            buildJsonArray {
+              if (systemPrompt.isNotBlank()) {
                 add(
                   buildJsonObject {
-                    put("role", role)
-                    put(
-                      "content",
-                      buildJsonArray {
-                        add(
-                          buildJsonObject {
-                            put("type", "text")
-                            put("text", msg.content.ifBlank { "این تصویر را بررسی و به فارسی توضیح بده." })
-                          }
-                        )
-                        add(
-                          buildJsonObject {
-                            put("type", "image_url")
-                            put(
-                              "image_url",
-                              buildJsonObject {
-                                put("url", "data:image/jpeg;base64,${msg.imageBase64}")
-                              },
-                            )
-                          }
-                        )
-                      },
-                    )
-                  }
-                )
-              } else {
-                add(
-                  buildJsonObject {
-                    put("role", role)
-                    put("content", msg.content)
+                    put("role", "system")
+                    put("content", systemPrompt)
                   }
                 )
               }
-            }
-          },
-        )
-      }
-
-      val postRequest =
-        Request.Builder()
-          .url("$baseUrl/v1/chat/completions")
-          .addHeader("Accept", "application/json")
-          .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-          .build()
-
-      try {
-        val (code, body) = executeCancellable(postRequest)
-        if (code in 200..299 && !looksLikeHtml(body)) {
-          val parsed = parseCompletionResponse(AiProviderType.CUSTOM_OPENAI, body)
-          if (parsed.isNotBlank()) {
-            return@withContext AiCompletionResult(content = parsed.trim(), modelUsed = safeModel)
-          }
-        } else if (code == 429) {
-          throw IllegalStateException(
-            "محدودیت نرخ موقت سرویس رایگان عمومی پر شده است. لطفاً کمی صبر کنید یا از «Gemini داخلی» استفاده نمایید."
+              messages.forEach { msg ->
+                val role = if (msg.role == "USER") "user" else "assistant"
+                if (msg.imageBase64 != null && msg.role == "USER") {
+                  add(
+                    buildJsonObject {
+                      put("role", role)
+                      put(
+                        "content",
+                        buildJsonArray {
+                          add(
+                            buildJsonObject {
+                              put("type", "text")
+                              put("text", msg.content.ifBlank { "این تصویر را بررسی و به فارسی توضیح بده." })
+                            }
+                          )
+                          add(
+                            buildJsonObject {
+                              put("type", "image_url")
+                              put(
+                                "image_url",
+                                buildJsonObject {
+                                  put("url", "data:image/jpeg;base64,${msg.imageBase64}")
+                                },
+                              )
+                            }
+                          )
+                        },
+                      )
+                    }
+                  )
+                } else {
+                  add(
+                    buildJsonObject {
+                      put("role", role)
+                      put("content", msg.content)
+                    }
+                  )
+                }
+              }
+            },
           )
         }
-      } catch (e: IllegalStateException) {
-        throw e
-      } catch (_: Exception) {
-        // Fall through to GET /text fallback if no image is attached
+
+        val postRequest =
+          Request.Builder()
+            .url("$baseUrl/v1/chat/completions")
+            .addHeader("Accept", "application/json")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        try {
+          val (code, body) = executeCancellable(postRequest)
+          lastHttpCode = code
+          if (code in 200..299 && !looksLikeHtml(body)) {
+            val parsed = parseCompletionResponse(AiProviderType.CUSTOM_OPENAI, body)
+            if (parsed.isNotBlank()) {
+              return@withContext AiCompletionResult(
+                content = parsed.trim(),
+                modelUsed = candidateModel,
+              )
+            }
+          } else if (code == 429) {
+            sawRateLimit = true
+          }
+        } catch (_: Exception) {
+          // Try next keyless candidate or GET /text fallback
+        }
       }
 
       val lastUser = messages.lastOrNull { it.role == "USER" }
       if (lastUser?.imageBase64 != null) {
         throw IllegalStateException(
-          "ارسال تصویر در این لحظه روی سرویس رایگان عمومی با خطا مواجه شد. می‌توانید برای تحلیل تصویر یا PDF از «Gemini داخلی» استفاده کنید."
+          if (sawRateLimit) {
+            "محدودیت نرخ موقت سرویس رایگان عمومی پر شده است. لطفاً کمی صبر کنید یا از «Gemini داخلی» استفاده نمایید."
+          } else {
+            "ارسال تصویر در این لحظه روی سرویس رایگان عمومی با خطا مواجه شد. می‌توانید برای تحلیل تصویر یا PDF از «Gemini داخلی» استفاده کنید."
+          }
         )
       }
 
@@ -353,28 +362,38 @@ class AiProviderClient(private val context: Context) {
         }.trim().take(2800)
 
       val encoded = URLEncoder.encode(combinedText, "UTF-8").replace("+", "%20")
-      val getRequest =
-        Request.Builder()
-          .url("$baseUrl/text/$encoded?model=$safeModel")
-          .get()
-          .build()
+      for (candidateModel in candidates) {
+        val getRequest =
+          Request.Builder()
+            .url("$baseUrl/text/$encoded?model=$candidateModel")
+            .get()
+            .build()
+        try {
+          val (getCode, getBody) = executeCancellable(getRequest)
+          lastHttpCode = getCode
+          if (getCode == 429) {
+            sawRateLimit = true
+            continue
+          }
+          if (getCode in 200..299 && !looksLikeHtml(getBody)) {
+            val reply = getBody.trim()
+            if (reply.isNotBlank()) {
+              return@withContext AiCompletionResult(content = reply, modelUsed = candidateModel)
+            }
+          }
+        } catch (_: Exception) {
+          // Try next candidate
+        }
+      }
 
-      val (getCode, getBody) = executeCancellable(getRequest)
-      if (getCode == 429) {
+      if (sawRateLimit) {
         throw IllegalStateException(
-          "محدودیت نرخ موقت سرویس رایگان عمومی پر شده است. کمی بعد دوباره تلاش کنید."
+          "محدودیت نرخ موقت سرویس رایگان عمومی پر شده است. کمی بعد دوباره تلاش کنید یا از «Gemini داخلی» استفاده نمایید."
         )
       }
-      if (getCode !in 200..299 || looksLikeHtml(getBody)) {
-        throw IllegalStateException(
-          "سرویس رایگان عمومی (بدون کلید) موقتاً در دسترس نیست (کد $getCode). می‌توانید از «Gemini داخلی» استفاده کنید."
-        )
-      }
-      val reply = getBody.trim()
-      if (reply.isBlank()) {
-        throw IllegalStateException("مدل رایگان عمومی پاسخی برنگرداند.")
-      }
-      AiCompletionResult(content = reply, modelUsed = safeModel)
+      throw IllegalStateException(
+        "سرویس رایگان عمومی (بدون کلید) موقتاً در دسترس نیست (کد $lastHttpCode). می‌توانید از «Gemini داخلی» استفاده کنید."
+      )
     }
 
   suspend fun generateKeylessImage(

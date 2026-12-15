@@ -6,16 +6,19 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import androidx.core.content.ContextCompat
 import kotlin.math.sqrt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Lightweight PCM energy monitor using VOICE_COMMUNICATION (hardware AEC when available)
+ * Lightweight PCM energy monitor using VOICE_COMMUNICATION (with hardware AEC/NS when available)
  * to detect when the user speaks over assistant TTS output for immediate barge-in interruption.
  */
 class BargeInAudioMonitor(private val context: Context) {
@@ -53,6 +56,8 @@ class BargeInAudioMonitor(private val context: Context) {
 
         val bufferSize = maxOf(minBuf, 2048)
         var record: AudioRecord? = null
+        var aec: AcousticEchoCanceler? = null
+        var noiseSuppressor: NoiseSuppressor? = null
         try {
           record =
             createAudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, sampleRate, bufferSize)
@@ -64,17 +69,38 @@ class BargeInAudioMonitor(private val context: Context) {
             return@launch
           }
 
+          if (AcousticEchoCanceler.isAvailable()) {
+            aec =
+              runCatching {
+                  AcousticEchoCanceler.create(record.audioSessionId)?.apply { enabled = true }
+                }
+                .getOrNull()
+          }
+          if (NoiseSuppressor.isAvailable()) {
+            noiseSuppressor =
+              runCatching {
+                  NoiseSuppressor.create(record.audioSessionId)?.apply { enabled = true }
+                }
+                .getOrNull()
+          }
+
           record.startRecording()
           onMonitorStatusChanged(true)
 
           val samples = ShortArray(1024)
+          val startedAtMs = System.currentTimeMillis()
           // Higher sensitivity -> lower RMS threshold needed to interrupt TTS
-          val thresholdRms = (0.24f - sensitivity.coerceIn(0.25f, 0.90f) * 0.19f).coerceIn(0.05f, 0.22f)
+          val thresholdRms =
+            (0.24f - sensitivity.coerceIn(0.25f, 0.90f) * 0.19f).coerceIn(0.05f, 0.22f)
           var consecutiveHits = 0
 
           while (isActive) {
             val read = record.read(samples, 0, samples.size)
             if (read > 0) {
+              // Ignore initial speaker/AEC warm-up burst so TTS onset doesn't self-interrupt
+              if (System.currentTimeMillis() - startedAtMs < WARMUP_SETTLE_MS) {
+                continue
+              }
               var sumSquares = 0.0
               for (i in 0 until read) {
                 val norm = samples[i] / 32768.0
@@ -90,6 +116,8 @@ class BargeInAudioMonitor(private val context: Context) {
               } else {
                 consecutiveHits = 0
               }
+            } else if (read < 0) {
+              break
             }
           }
         } catch (_: SecurityException) {
@@ -97,14 +125,10 @@ class BargeInAudioMonitor(private val context: Context) {
         } catch (_: IllegalStateException) {
           onMonitorStatusChanged(false)
         } finally {
-          try {
-            record?.stop()
-          } catch (_: Exception) {
-          }
-          try {
-            record?.release()
-          } catch (_: Exception) {
-          }
+          runCatching { aec?.release() }
+          runCatching { noiseSuppressor?.release() }
+          runCatching { record?.stop() }
+          runCatching { record?.release() }
           onMonitorStatusChanged(false)
         }
       }
@@ -113,6 +137,12 @@ class BargeInAudioMonitor(private val context: Context) {
   fun stop() {
     monitorJob?.cancel()
     monitorJob = null
+  }
+
+  suspend fun stopAndWait() {
+    val job = monitorJob
+    monitorJob = null
+    job?.cancelAndJoin()
   }
 
   private fun createAudioRecord(source: Int, sampleRate: Int, bufferSize: Int): AudioRecord? {
@@ -134,5 +164,9 @@ class BargeInAudioMonitor(private val context: Context) {
     } catch (_: IllegalArgumentException) {
       null
     }
+  }
+
+  companion object {
+    private const val WARMUP_SETTLE_MS = 650L
   }
 }

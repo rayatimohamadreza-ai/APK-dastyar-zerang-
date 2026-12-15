@@ -5,16 +5,20 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.audio.AudioRecordUiState
 import com.example.audio.AudioRecordVoiceManager
+import com.example.audio.LiveConversationCoordinator
 import com.example.audio.PersianTtsManager
 import com.example.data.AiRepository
 import com.example.data.SettingsRepository
 import com.example.data.ZirakSettingsData
 import com.example.model.AiEngineMode
 import com.example.model.AiProviderType
+import com.example.model.ApiProfileUi
 import com.example.model.PersianVoiceProfiles
 import com.example.model.TtsPlaybackStatus
+import com.example.service.WakeWordServiceBus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -60,6 +64,7 @@ class CenterVoiceRecordViewModel(
   private val errorFlow = MutableStateFlow<String?>(null)
 
   private var sendJob: Job? = null
+  private var startHandoffJob: Job? = null
 
   private val latestSettings: StateFlow<ZirakSettingsData> =
     settingsRepository.settingsFlow.stateIn(
@@ -68,10 +73,17 @@ class CenterVoiceRecordViewModel(
       initialValue = ZirakSettingsData(),
     )
 
+  private val latestProfiles: StateFlow<List<ApiProfileUi>> =
+    aiRepository.profilesFlow.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = emptyList(),
+    )
+
   val uiState: StateFlow<CenterVoiceFabUiState> =
     combine(
         audioRecorder.state,
-        aiRepository.profilesFlow,
+        latestProfiles,
         latestSettings,
         isSendingFlow,
         activeConversationIdFlow,
@@ -84,7 +96,7 @@ class CenterVoiceRecordViewModel(
       ) { values ->
         val rec = values[0] as AudioRecordUiState
         @Suppress("UNCHECKED_CAST")
-        val profiles = values[1] as List<com.example.model.ApiProfileUi>
+        val profiles = values[1] as List<ApiProfileUi>
         val settings = values[2] as ZirakSettingsData
         val sending = values[3] as Boolean
         val convId = values[4] as Long?
@@ -95,14 +107,17 @@ class CenterVoiceRecordViewModel(
         val localError = values[9] as String?
         val playback = values[10] as TtsPlaybackStatus
 
+        val hasVoiceReady =
+          settings.aiEngineMode != AiEngineMode.CUSTOM_PROFILE ||
+            profiles.any { it.providerType == AiProviderType.GEMINI } ||
+            true
+
         CenterVoiceFabUiState(
           isRecording = rec.isRecording,
           isSendingToGemini = sending,
           amplitude = rec.amplitude,
           elapsedSeconds = rec.elapsedSeconds,
-          hasGeminiProfile =
-            settings.aiEngineMode != AiEngineMode.CUSTOM_PROFILE ||
-              profiles.any { it.providerType == AiProviderType.GEMINI },
+          hasGeminiProfile = hasVoiceReady,
           activeConversationId = convId,
           lastUserMessageLabel = userLabel,
           lastReplyText = reply,
@@ -115,25 +130,45 @@ class CenterVoiceRecordViewModel(
       .stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = CenterVoiceFabUiState(),
+        initialValue = CenterVoiceFabUiState(hasGeminiProfile = true),
       )
 
   fun hasMicPermission(): Boolean = audioRecorder.hasRecordAudioPermission()
 
   fun startRecording() {
     if (isSendingFlow.value) return
+    startHandoffJob?.cancel()
     ttsManager.stop()
     audioRecorder.clearError()
     errorFlow.value = null
     infoNoticeFlow.value = null
-    audioRecorder.startRecording {
-      // Automatically stop and send if the 60s cap is reached
-      stopAndSendToGemini()
+    LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_CENTER_VOICE, true)
+
+    val needsWakeHandoff = WakeWordServiceBus.state.value.isListeningForWakeWord
+    if (needsWakeHandoff) {
+      startHandoffJob =
+        viewModelScope.launch {
+          delay(160L)
+          val started = audioRecorder.startRecording { stopAndSendToGemini() }
+          if (!started) {
+            LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_CENTER_VOICE, false)
+          }
+        }
+    } else {
+      val started = audioRecorder.startRecording { stopAndSendToGemini() }
+      if (!started) {
+        LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_CENTER_VOICE, false)
+      }
     }
   }
 
   fun stopAndSendToGemini() {
-    if (!audioRecorder.state.value.isRecording || isSendingFlow.value) return
+    startHandoffJob?.cancel()
+    startHandoffJob = null
+    if (!audioRecorder.state.value.isRecording || isSendingFlow.value) {
+      LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_CENTER_VOICE, false)
+      return
+    }
     sendJob?.cancel()
     sendJob =
       viewModelScope.launch {
@@ -142,6 +177,7 @@ class CenterVoiceRecordViewModel(
         infoNoticeFlow.value = null
 
         val clipResult = audioRecorder.stopAndGetClip()
+        LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_CENTER_VOICE, false)
         val clip =
           clipResult.getOrElse { err ->
             isSendingFlow.value = false
@@ -151,7 +187,10 @@ class CenterVoiceRecordViewModel(
 
         try {
           val settings = latestSettings.value
-          val useBuiltInAudio = settings.aiEngineMode != AiEngineMode.CUSTOM_PROFILE
+          val hasCustomGeminiProfile =
+            latestProfiles.value.any { it.providerType == AiProviderType.GEMINI }
+          val useBuiltInAudio =
+            settings.aiEngineMode != AiEngineMode.CUSTOM_PROFILE || !hasCustomGeminiProfile
           val outcome =
             aiRepository.sendVoiceMessageToGemini(
               audioFilePath = clip.filePath,
@@ -160,6 +199,7 @@ class CenterVoiceRecordViewModel(
               useBuiltInGemini = useBuiltInAudio,
               builtInModelId = settings.builtInGeminiModelId,
               existingConversationId = activeConversationIdFlow.value,
+              spokenReplyMode = settings.autoSpeakVoiceReplies,
             )
           activeConversationIdFlow.value = outcome.conversationId
           lastUserLabelFlow.value = outcome.userMessageLabel
@@ -187,8 +227,11 @@ class CenterVoiceRecordViewModel(
   }
 
   fun cancelRecording() {
+    startHandoffJob?.cancel()
+    startHandoffJob = null
     audioRecorder.cancelRecording()
     audioRecorder.clearError()
+    LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_CENTER_VOICE, false)
     errorFlow.value = null
   }
 
@@ -218,11 +261,15 @@ class CenterVoiceRecordViewModel(
   }
 
   fun dismissOverlay() {
+    startHandoffJob?.cancel()
+    startHandoffJob = null
     sendJob?.cancel()
     sendJob = null
     isSendingFlow.value = false
     if (uiState.value.isRecording) {
       cancelRecording()
+    } else {
+      LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_CENTER_VOICE, false)
     }
     ttsManager.stop()
     audioRecorder.clearError()
@@ -234,11 +281,17 @@ class CenterVoiceRecordViewModel(
   }
 
   override fun onCleared() {
+    startHandoffJob?.cancel()
     sendJob?.cancel()
     if (audioRecorder.state.value.isRecording) {
       audioRecorder.cancelRecording()
     }
+    LiveConversationCoordinator.setMicOwnerActive(MIC_OWNER_CENTER_VOICE, false)
     super.onCleared()
+  }
+
+  companion object {
+    private const val MIC_OWNER_CENTER_VOICE = "center_voice_record"
   }
 
   class Factory(

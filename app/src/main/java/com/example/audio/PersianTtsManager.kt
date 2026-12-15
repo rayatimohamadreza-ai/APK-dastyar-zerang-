@@ -131,7 +131,12 @@ class PersianTtsManager(
       }
       AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
         duckedByAudioFocus = true
-        mediaPlayer?.setVolume((lastVolume * 0.3f).coerceAtLeast(0.1f), (lastVolume * 0.3f).coerceAtLeast(0.1f))
+        runCatching {
+          mediaPlayer?.setVolume(
+            (lastVolume * 0.3f).coerceAtLeast(0.1f),
+            (lastVolume * 0.3f).coerceAtLeast(0.1f),
+          )
+        }
         diagnosticsRecorder.recordEvent(
           category = TtsDiagnosticCategory.AUDIO_FOCUS,
           titleFa = "کاهش موقت صدای دستیار (Ducking)",
@@ -142,7 +147,7 @@ class PersianTtsManager(
       AudioManager.AUDIOFOCUS_GAIN -> {
         if (duckedByAudioFocus) {
           duckedByAudioFocus = false
-          mediaPlayer?.setVolume(lastVolume, lastVolume)
+          runCatching { mediaPlayer?.setVolume(lastVolume, lastVolume) }
         }
         if (pausedByAudioFocus && _playbackStatus.value == TtsPlaybackStatus.PAUSED) {
           pausedByAudioFocus = false
@@ -255,9 +260,15 @@ class PersianTtsManager(
           return@OnInitListener
         }
 
+        val speechUsage =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            AudioAttributes.USAGE_ASSISTANT
+          } else {
+            AudioAttributes.USAGE_MEDIA
+          }
         engine.setAudioAttributes(
           AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+            .setUsage(speechUsage)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
         )
@@ -286,16 +297,18 @@ class PersianTtsManager(
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
+              val session = utteranceId?.split("_")?.getOrNull(1)?.toIntOrNull()
               scope.launch {
-                if (!usingMediaPlayerSession) {
+                if (!usingMediaPlayerSession && (session == null || session == utteranceSessionId)) {
                   finishPlaybackToIdle()
                 }
               }
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
+              val session = utteranceId?.split("_")?.getOrNull(1)?.toIntOrNull()
               scope.launch {
-                if (!usingMediaPlayerSession) {
+                if (!usingMediaPlayerSession && (session == null || session == utteranceSessionId)) {
                   finishPlaybackToIdle()
                 }
               }
@@ -537,10 +550,19 @@ class PersianTtsManager(
       return true
     }
 
+    startMediaPlayerFallbackSession(chunks = chunks, profile = profile, sessionId = sessionId)
+    return true
+  }
+
+  private fun startMediaPlayerFallbackSession(
+    chunks: List<String>,
+    profile: VoiceProfile,
+    sessionId: Int,
+  ) {
     usingMediaPlayerSession = true
     val speechText = chunks.joinToString(" ").take(450)
     _playbackStatus.value = TtsPlaybackStatus.LOADING
-
+    activeSynthJob?.cancel()
     activeSynthJob =
       scope.launch {
         val cloudFile =
@@ -571,8 +593,6 @@ class PersianTtsManager(
             "پخش صوت در این دستگاه با خطا مواجه شد. وضعیت صدای رسانه گوشی را بررسی کنید."
         }
       }
-
-    return true
   }
 
   private suspend fun getOrSynthesizeCloudWav(text: String, profile: VoiceProfile): File? =
@@ -604,22 +624,29 @@ class PersianTtsManager(
           prepare()
           applyPlayerParams(this, profile)
           setOnCompletionListener {
-            if (sessionId == utteranceSessionId) {
-              releaseMediaPlayerOnly()
-              finishPlaybackToIdle()
+            scope.launch {
+              if (sessionId == utteranceSessionId) {
+                releaseMediaPlayerOnly()
+                finishPlaybackToIdle()
+              }
             }
           }
           setOnErrorListener { _, _, _ ->
-            if (sessionId == utteranceSessionId) {
-              releaseMediaPlayerOnly()
-              finishPlaybackToIdle()
+            scope.launch {
+              if (sessionId == utteranceSessionId) {
+                releaseMediaPlayerOnly()
+                finishPlaybackToIdle()
+              }
             }
             true
           }
-          start()
+          if (!pausedByAudioFocus) {
+            start()
+          }
         }
       mediaPlayer = player
-      _playbackStatus.value = TtsPlaybackStatus.SPEAKING
+      _playbackStatus.value =
+        if (pausedByAudioFocus) TtsPlaybackStatus.PAUSED else TtsPlaybackStatus.SPEAKING
       true
     } catch (_: Exception) {
       releaseMediaPlayerOnly()
@@ -647,22 +674,29 @@ class PersianTtsManager(
           prepare()
           applyPlayerParams(this, profile)
           setOnCompletionListener {
-            if (sessionId == utteranceSessionId) {
-              releaseMediaPlayerOnly()
-              finishPlaybackToIdle()
+            scope.launch {
+              if (sessionId == utteranceSessionId) {
+                releaseMediaPlayerOnly()
+                finishPlaybackToIdle()
+              }
             }
           }
           setOnErrorListener { _, _, _ ->
-            if (sessionId == utteranceSessionId) {
-              releaseMediaPlayerOnly()
-              finishPlaybackToIdle()
+            scope.launch {
+              if (sessionId == utteranceSessionId) {
+                releaseMediaPlayerOnly()
+                finishPlaybackToIdle()
+              }
             }
             true
           }
-          start()
+          if (!pausedByAudioFocus) {
+            start()
+          }
         }
       mediaPlayer = player
-      _playbackStatus.value = TtsPlaybackStatus.SPEAKING
+      _playbackStatus.value =
+        if (pausedByAudioFocus) TtsPlaybackStatus.PAUSED else TtsPlaybackStatus.SPEAKING
       true
     } catch (_: Exception) {
       releaseMediaPlayerOnly()
@@ -672,9 +706,14 @@ class PersianTtsManager(
 
   private fun applyPlayerParams(player: MediaPlayer, profile: VoiceProfile) {
     player.setVolume(lastVolume, lastVolume)
-    runCatching {
-      val speed = (lastSpeed * profile.rateMultiplier).coerceIn(0.65f, 1.55f)
-      player.playbackParams = PlaybackParams().setSpeed(speed)
+    val speed = (lastSpeed * profile.rateMultiplier).coerceIn(0.65f, 1.55f)
+    if (kotlin.math.abs(speed - 1.0f) > 0.03f) {
+      runCatching {
+        player.playbackParams = PlaybackParams().setSpeed(speed)
+      }
+      if (pausedByAudioFocus && runCatching { player.isPlaying }.getOrDefault(false)) {
+        runCatching { player.pause() }
+      }
     }
   }
 
@@ -684,10 +723,16 @@ class PersianTtsManager(
       if (player != null && player.isPlaying) {
         runCatching { player.pause() }
         _playbackStatus.value = TtsPlaybackStatus.PAUSED
+      } else if (_playbackStatus.value == TtsPlaybackStatus.LOADING ||
+        _playbackStatus.value == TtsPlaybackStatus.SPEAKING
+      ) {
+        _playbackStatus.value = TtsPlaybackStatus.PAUSED
       }
       return
     }
-    if (_playbackStatus.value == TtsPlaybackStatus.SPEAKING) {
+    if (_playbackStatus.value == TtsPlaybackStatus.SPEAKING ||
+      _playbackStatus.value == TtsPlaybackStatus.LOADING
+    ) {
       tts?.stop()
       _playbackStatus.value = TtsPlaybackStatus.PAUSED
     }
@@ -872,16 +917,39 @@ class PersianTtsManager(
   }
 
   private fun speakCurrentChunk() {
-    val engine = tts ?: return
+    val engine = tts
+    if (engine == null) {
+      val fallbackProfile = lastProfile
+      if (fallbackProfile != null && activeChunks.isNotEmpty()) {
+        startMediaPlayerFallbackSession(activeChunks, fallbackProfile, utteranceSessionId)
+      } else {
+        finishPlaybackToIdle()
+      }
+      return
+    }
     if (currentChunkIndex >= activeChunks.size) {
-      _playbackStatus.value = TtsPlaybackStatus.IDLE
-      _previewingProfileId.value = null
+      finishPlaybackToIdle()
       return
     }
     val chunk = activeChunks[currentChunkIndex]
     val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, lastVolume) }
     val utteranceId = "zirak_${utteranceSessionId}_$currentChunkIndex"
-    engine.speak(chunk, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+    val speakResult = engine.speak(chunk, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+    if (speakResult != TextToSpeech.SUCCESS) {
+      diagnosticsRecorder.recordEvent(
+        category = TtsDiagnosticCategory.LOCALE_INIT,
+        titleFa = "پخش مستقیم سیستم ناموفق بود؛ جابه‌جایی به لایه پشتیبان",
+        detailFa = "TextToSpeech.speak بازگشت=$speakResult؛ استفاده از پخش ابری یا آفلاین.",
+        isSuccess = false,
+      )
+      val fallbackProfile = lastProfile
+      val remainingChunks = activeChunks.drop(currentChunkIndex)
+      if (fallbackProfile != null && remainingChunks.isNotEmpty()) {
+        startMediaPlayerFallbackSession(remainingChunks, fallbackProfile, utteranceSessionId)
+      } else {
+        finishPlaybackToIdle()
+      }
+    }
   }
 
   private fun applyVoiceTuning(engine: TextToSpeech, profile: VoiceProfile, userSpeed: Float) {
@@ -978,7 +1046,10 @@ class PersianTtsManager(
         }
 
         recheckPersianLocale()
-        delay(350L)
+        repeat(15) {
+          if (_diagnostics.value.isInitialized) return@repeat
+          delay(100L)
+        }
 
         val currentTelemetry = telemetry.value
         val localeOk =
@@ -1106,12 +1177,21 @@ class PersianTtsManager(
   }
 
   companion object {
+    private val MARKDOWN_LINK_REGEX = Regex("\\[([^\\]]+)]\\(https?://[^)]+\\)")
+    private val BARE_URL_REGEX = Regex("https?://\\S+")
+
     fun splitIntoSpeechChunks(rawText: String): List<String> {
       val cleaned =
         rawText
+          .replace(MARKDOWN_LINK_REGEX, "$1")
+          .replace(BARE_URL_REGEX, "")
           .replace("```", " ")
+          .replace("`", "")
           .replace("**", "")
           .replace("##", "")
+          .replace("#", "")
+          .replace(Regex("(?m)^\\s*[-*]\\s+"), "")
+          .replace(Regex("\\s{2,}"), " ")
           .trim()
       if (cleaned.isEmpty()) return emptyList()
 

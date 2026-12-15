@@ -6,7 +6,6 @@ enum class PhoneCommandTab(val labelFa: String) {
   SMS_COMMAND("پیامک و فرمان سریع"),
   ALARM_MEDIA("آلارم و موسیقی"),
   APPS("برنامه‌ها و مستعار"),
-  NOTIFICATIONS("اعلان‌ها"),
 }
 
 enum class MediaAction(val labelFa: String) {
@@ -36,15 +35,6 @@ data class InstalledAppEntry(
   val builtInAliases: List<String> = emptyList(),
 )
 
-data class CapturedNotificationItem(
-  val key: String,
-  val packageName: String,
-  val appName: String,
-  val title: String,
-  val text: String,
-  val timestampMs: Long,
-)
-
 sealed interface ParsedPhoneCommand {
   data class SetAlarm(val hour: Int, val minute: Int, val label: String) : ParsedPhoneCommand
 
@@ -54,8 +44,6 @@ sealed interface ParsedPhoneCommand {
   data class MediaControl(val action: MediaAction) : ParsedPhoneCommand
 
   data class LaunchApp(val appQuery: String) : ParsedPhoneCommand
-
-  data object ReadNotifications : ParsedPhoneCommand
 
   data class Unknown(val rawText: String) : ParsedPhoneCommand
 }
@@ -105,16 +93,7 @@ object PhoneCommandParser {
       WakeWordMatcher.normalizePersian(normalizeDigits(rawCommand))
     if (normalized.isEmpty()) return ParsedPhoneCommand.Unknown(rawCommand)
 
-    // 1. Notifications summary
-    if (
-      normalized.contains("اعلان") ||
-        normalized.contains("نوتیف") ||
-        normalized.contains("نوتیفیکیشن")
-    ) {
-      return ParsedPhoneCommand.ReadNotifications
-    }
-
-    // 2. Music / Media control
+    // 1. Music / Media control
     when {
       normalized.contains("اهنگ بعد") ||
         normalized.contains("آهنگ بعد") ||
